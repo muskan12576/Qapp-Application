@@ -9,6 +9,7 @@ import 'package:qapp/Views/AiAssistantModule/widgets/gemini_live_orb.dart';
 import 'package:qapp/Views/AuthModule/profile_screen.dart';
 import 'package:qapp/Views/CallModule/calls_screen.dart';
 import 'package:qapp/Views/CallModule/group_call_screen.dart';
+import 'package:qapp/Views/CallModule/model/call_vm.dart';
 import 'package:qapp/Views/CallModule/voice_call_screen.dart';
 import 'package:qapp/Views/CallModule/video_call_screen.dart';
 import 'package:qapp/Views/ChatModule/chat_open_screen.dart';
@@ -43,12 +44,16 @@ class _AiVoiceAssistantSheetState extends State<AiVoiceAssistantSheet> {
   bool _isSpeaking = false;
   StreamSubscription? _ttsSub;
 
-  String _assistantPrompt = "Haan ji, boliye! Main sun rahi hoon. Kya karna hai?";
+  String _assistantPrompt = "Haan ji, boliye!";
   String _recognizedSpeech = "";
   Map<String, dynamic>? _conversationContext;
   List<dynamic>? _duplicateContacts;
   AiVoiceCommandResponse? _pendingDuplicateResponse;
   Timer? _speechSilenceTimer;
+  int _listenEpoch = 0;
+  bool _disposed = false;
+  String _lastDispatchedLower = "";
+  DateTime? _lastSpeechCompletedAt;
 
   @override
   void initState() {
@@ -61,12 +66,14 @@ class _AiVoiceAssistantSheetState extends State<AiVoiceAssistantSheet> {
   }
 
   Future<void> _greetAndListen() async {
-    const greeting = "Haan ji, boliye! Main sun rahi hoon. Kya karna hai?";
+    const greeting = "Haan ji, boliye!";
     await _speakAndListen(greeting, keepListening: true);
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    _listenEpoch++;
     _speechSilenceTimer?.cancel();
     _ttsSub?.cancel();
     TtsService.instance.stop();
@@ -80,7 +87,7 @@ class _AiVoiceAssistantSheetState extends State<AiVoiceAssistantSheet> {
     bool keepListening = true,
     bool isClosing = false,
   }) async {
-    if (!mounted) return;
+    if (!mounted || _disposed) return;
     _speechSilenceTimer?.cancel();
     setState(() {
       _assistantPrompt = prompt;
@@ -89,23 +96,24 @@ class _AiVoiceAssistantSheetState extends State<AiVoiceAssistantSheet> {
     });
 
     await TtsService.instance.speak(prompt);
-    if (!mounted) return;
+    if (!mounted || _disposed) return;
 
     if (isClosing) {
-      await Future.delayed(const Duration(milliseconds: 500));
+      await Future.delayed(const Duration(milliseconds: 300));
       if (mounted) Navigator.of(context).pop();
       return;
     }
 
     if (keepListening) {
-      await Future.delayed(const Duration(milliseconds: 250));
-      if (mounted) _startVoiceRecognition();
+      await Future.delayed(const Duration(milliseconds: 80));
+      if (mounted && !_disposed && !_isProcessing) _startVoiceRecognition();
     }
   }
 
   Future<void> _startVoiceRecognition() async {
-    if (!mounted) return;
+    if (!mounted || _disposed || _isProcessing) return;
     _speechSilenceTimer?.cancel();
+    final epoch = ++_listenEpoch;
     setState(() {
       _isListening = true;
       _recognizedSpeech = "";
@@ -113,33 +121,36 @@ class _AiVoiceAssistantSheetState extends State<AiVoiceAssistantSheet> {
 
     final started = await SpeechService.instance.startListening(
       onResult: (text, isFinal) {
-        if (!mounted || _isProcessing) return;
+        if (!mounted || _disposed || _isProcessing || epoch != _listenEpoch) return;
         setState(() {
           _recognizedSpeech = text;
         });
 
         if (isFinal && text.trim().isNotEmpty) {
           _speechSilenceTimer?.cancel();
-          _onSpeechComplete(text.trim());
+          _onSpeechComplete(text.trim(), expectedEpoch: epoch);
         } else if (text.trim().isNotEmpty) {
-          // Continuous voice debounce: auto-complete after 1.3s pause in speech
           _speechSilenceTimer?.cancel();
-          _speechSilenceTimer = Timer(const Duration(milliseconds: 1300), () {
-            if (mounted && !_isProcessing && _recognizedSpeech.trim().isNotEmpty) {
-              _onSpeechComplete(_recognizedSpeech.trim());
+          _speechSilenceTimer = Timer(const Duration(milliseconds: 950), () {
+            if (mounted &&
+                !_disposed &&
+                !_isProcessing &&
+                epoch == _listenEpoch &&
+                _recognizedSpeech.trim().isNotEmpty) {
+              _onSpeechComplete(_recognizedSpeech.trim(), expectedEpoch: epoch);
             }
           });
         }
       },
       onStatus: (status) {
-        debugPrint('🎙️ [ASSISTANT] Speech Status: $status');
+        if (!mounted || _disposed || epoch != _listenEpoch) return;
         if (status == 'notListening' || status == 'done') {
           _speechSilenceTimer?.cancel();
-          if (mounted && !_isProcessing) {
+          if (!_isProcessing) {
             final pending = _recognizedSpeech.trim();
             _recognizedSpeech = "";
             if (pending.isNotEmpty) {
-              _onSpeechComplete(pending);
+              _onSpeechComplete(pending, expectedEpoch: epoch);
             } else {
               setState(() => _isListening = false);
             }
@@ -148,7 +159,7 @@ class _AiVoiceAssistantSheetState extends State<AiVoiceAssistantSheet> {
       },
     );
 
-    if (!started && mounted) {
+    if (!started && mounted && epoch == _listenEpoch) {
       setState(() {
         _isListening = false;
         _assistantPrompt = "Mic on karne ke liye orb par tap karein:";
@@ -160,12 +171,13 @@ class _AiVoiceAssistantSheetState extends State<AiVoiceAssistantSheet> {
     HapticFeedback.selectionClick();
     _speechSilenceTimer?.cancel();
     if (_isListening) {
+      final epoch = _listenEpoch;
       await SpeechService.instance.stopListening();
       setState(() => _isListening = false);
       final pending = _recognizedSpeech.trim();
       _recognizedSpeech = "";
       if (pending.isNotEmpty) {
-        _onSpeechComplete(pending);
+        _onSpeechComplete(pending, expectedEpoch: epoch);
       }
     } else {
       await TtsService.instance.stop();
@@ -173,25 +185,29 @@ class _AiVoiceAssistantSheetState extends State<AiVoiceAssistantSheet> {
     }
   }
 
-  DateTime? _lastSpeechCompletedAt;
-
-  Future<void> _onSpeechComplete(String speechText) async {
+  Future<void> _onSpeechComplete(String speechText, {int? expectedEpoch}) async {
     _speechSilenceTimer?.cancel();
-    if (_isProcessing) return;
+    if (_isProcessing || _disposed) return;
+    if (expectedEpoch != null && expectedEpoch != _listenEpoch) return;
 
-    // Debounce to prevent 1 message firing multiple times within 1.5s
+    final textToProcess = speechText.trim();
+    if (textToProcess.isEmpty) return;
+
     final now = DateTime.now();
+    final norm = textToProcess.toLowerCase();
     if (_lastSpeechCompletedAt != null &&
-        now.difference(_lastSpeechCompletedAt!) < const Duration(milliseconds: 1500)) {
-      debugPrint('⚠️ [ASSISTANT] Duplicate rapid speech trigger ignored');
+        norm == _lastDispatchedLower &&
+        now.difference(_lastSpeechCompletedAt!) < const Duration(milliseconds: 2800)) {
+      debugPrint('⚠️ [ASSISTANT] Duplicate speech trigger ignored: $norm');
       return;
     }
-    _lastSpeechCompletedAt = now;
 
-    // Immediately lock processing state synchronously!
+    // Invalidate current listen epoch immediately so stale STT callbacks cannot re-fire
+    _listenEpoch++;
+    _lastSpeechCompletedAt = now;
+    _lastDispatchedLower = norm;
     _isProcessing = true;
     _isListening = false;
-    final textToProcess = speechText.trim();
     _recognizedSpeech = "";
 
     if (mounted) {
@@ -200,14 +216,14 @@ class _AiVoiceAssistantSheetState extends State<AiVoiceAssistantSheet> {
         _isListening = false;
         _duplicateContacts = null;
         _recognizedSpeech = textToProcess;
-        _assistantPrompt = "Sun raha hoon...";
+        _assistantPrompt = "Samajh raha hoon...";
       });
     }
 
     try {
       await SpeechService.instance.stopListening();
     } catch (_) {}
-    if (!mounted) return;
+    if (!mounted || _disposed) return;
 
     final lower = textToProcess.toLowerCase();
 
@@ -250,6 +266,9 @@ class _AiVoiceAssistantSheetState extends State<AiVoiceAssistantSheet> {
 
     // Handle IGNORED_DUPLICATE from backend
     if (response.intent == "IGNORED_DUPLICATE") {
+      if (mounted && !_disposed) {
+        _startVoiceRecognition();
+      }
       return;
     }
 
@@ -486,13 +505,32 @@ class _AiVoiceAssistantSheetState extends State<AiVoiceAssistantSheet> {
       );
 
       if (!mounted) return;
+      String roomId = 'group_${DateTime.now().millisecondsSinceEpoch}';
+      String? callId;
+      String? token;
+      try {
+        final callRes = await CallViewModel.instance.initiateGroupCall(
+          recipientIds: pIds,
+          callType: isVideo ? 'video' : 'voice',
+          groupName: names,
+        );
+        if (callRes != null) {
+          roomId = callRes['roomId']?.toString() ?? roomId;
+          callId = callRes['callId']?.toString();
+          token = callRes['token']?.toString();
+        }
+      } catch (_) {}
+
+      if (!mounted) return;
       Navigator.of(context).pop();
 
       GlobalVariable.navState.currentState?.push(
         qRoute(
           GroupCallScreen(
             groupName: names,
-            roomId: 'group_${DateTime.now().millisecondsSinceEpoch}',
+            roomId: roomId,
+            callId: callId,
+            token: token,
             participantIds: pIds,
             isVideo: isVideo,
           ),

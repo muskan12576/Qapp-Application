@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:qapp/Services/api_service.dart';
+import 'package:qapp/Utills/app_constants.dart';
 
 class AiVoiceCommandResponse {
   final String intent;
@@ -75,7 +76,7 @@ class AiAssistantService {
       };
       if (context != null) payload['context'] = context;
 
-      final res = await _api.postRequest('/api/v1/ai/voice-command', payload);
+      final res = await _api.postRequest(AppConstants.aiVoiceCommandApi, payload);
 
       if (res != null && (res.statusCode == 200 || res.statusCode == 201)) {
         final Map<String, dynamic> json = jsonDecode(res.body);
@@ -108,7 +109,7 @@ class AiAssistantService {
       if (mapsUrl != null) payload['mapsUrl'] = mapsUrl;
       if (messageBody != null) payload['messageBody'] = messageBody;
 
-      final res = await _api.postRequest('/api/v1/ai/execute-action', payload);
+      final res = await _api.postRequest(AppConstants.aiExecuteActionApi, payload);
 
       if (res != null && (res.statusCode == 200 || res.statusCode == 201)) {
         final Map<String, dynamic> json = jsonDecode(res.body);

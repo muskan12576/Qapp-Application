@@ -11,20 +11,19 @@ class SpeechService {
   final stt.SpeechToText _speech = stt.SpeechToText();
   bool _isInitialized = false;
   bool _isListening = false;
+  int _sessionEpoch = 0;
   Function(String status)? _currentStatusCallback;
 
   bool get isListening => _isListening;
   bool get isAvailable => _isInitialized;
+  int get sessionEpoch => _sessionEpoch;
 
-  // Stream of recognized speech text
   final _textController = StreamController<String>.broadcast();
   Stream<String> get onSpeechText => _textController.stream;
 
-  // Stream of sound level (0 to 10 for audio waveform animation)
   final _soundLevelController = StreamController<double>.broadcast();
   Stream<double> get onSoundLevel => _soundLevelController.stream;
 
-  // Stream of recognition status ('listening', 'notListening', 'done', 'error')
   final _statusController = StreamController<String>.broadcast();
   Stream<String> get onStatus => _statusController.stream;
 
@@ -55,7 +54,7 @@ class SpeechService {
           _statusController.add('error');
           _currentStatusCallback?.call('error');
         },
-        debugLogging: true,
+        debugLogging: false,
       );
       return _isInitialized;
     } catch (e) {
@@ -70,10 +69,11 @@ class SpeechService {
     Function(String status)? onStatus,
     String? localeId,
   }) async {
-    _currentStatusCallback = onStatus;
+    final epoch = ++_sessionEpoch;
+    _currentStatusCallback = null;
+
     final ready = await initialize();
-    if (!ready) {
-      debugPrint('⚠️ [SPEECH] SpeechToText not available or permission denied');
+    if (!ready || epoch != _sessionEpoch) {
       return false;
     }
 
@@ -81,6 +81,13 @@ class SpeechService {
       if (_speech.isListening) {
         await _speech.stop();
       }
+      if (epoch != _sessionEpoch) return false;
+
+      _currentStatusCallback = (status) {
+        if (epoch == _sessionEpoch) {
+          onStatus?.call(status);
+        }
+      };
 
       _isListening = true;
       _statusController.add('listening');
@@ -88,19 +95,22 @@ class SpeechService {
 
       await _speech.listen(
         onResult: (result) {
+          if (epoch != _sessionEpoch) return;
           final text = result.recognizedWords;
           _textController.add(text);
           onResult(text, result.finalResult);
         },
         onSoundLevelChange: (level) {
-          _soundLevelController.add(level.clamp(0.0, 10.0));
+          if (epoch == _sessionEpoch) {
+            _soundLevelController.add(level.clamp(0.0, 10.0));
+          }
         },
         listenOptions: stt.SpeechListenOptions(
           listenMode: stt.ListenMode.dictation,
           listenFor: const Duration(seconds: 45),
-          pauseFor: const Duration(seconds: 3),
+          pauseFor: const Duration(seconds: 2),
           localeId: localeId,
-          cancelOnError: false,
+          cancelOnError: true,
           partialResults: true,
         ),
       );
@@ -115,14 +125,14 @@ class SpeechService {
   }
 
   Future<void> stopListening() async {
-    if (_isListening) {
+    _sessionEpoch++;
+    _currentStatusCallback = null;
+    if (_isListening || _speech.isListening) {
       try {
         await _speech.stop();
       } catch (_) {}
       _isListening = false;
       _statusController.add('notListening');
-      _currentStatusCallback?.call('notListening');
-      _currentStatusCallback = null;
     }
   }
 }

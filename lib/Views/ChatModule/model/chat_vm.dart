@@ -80,9 +80,38 @@ class ChatViewModel extends BaseViewModel {
     return res != null && res.statusCode == 200;
   }
 
-  Future<bool> editMessage(String messageId, String newBody) async {
+  Future<Map<String, dynamic>?> editMessage(String messageId, String newBody) async {
     final res = await _api.putRequest(AppConstants.chatMessageApi(messageId), {'body': newBody});
-    return res != null && res.statusCode == 200;
+    if (res != null && res.statusCode == 200) {
+      final json = jsonDecode(res.body);
+      return Map<String, dynamic>.from(json['data']?['message'] ?? {});
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>?> getMessageEditHistory(String messageId) async {
+    final res = await _api.getRequest(AppConstants.chatMessageHistoryApi(messageId));
+    if (res != null && res.statusCode == 200) {
+      final json = jsonDecode(res.body);
+      return Map<String, dynamic>.from(json['data'] ?? {});
+    }
+    return null;
+  }
+
+  Future<bool> reportEditedMessage(
+    String messageId, {
+    String reason = 'Abusive edit',
+    String? description,
+  }) async {
+    final res = await _api.postRequest(
+      AppConstants.chatMessageReportEditApi(messageId),
+      {
+        'reason': reason,
+        if (description != null && description.trim().isNotEmpty)
+          'description': description.trim(),
+      },
+    );
+    return res != null && (res.statusCode == 200 || res.statusCode == 201);
   }
 
   Future<bool> deleteMessage(String messageId, {bool deleteForEveryone = false}) async {
@@ -92,7 +121,7 @@ class ChatViewModel extends BaseViewModel {
   }
 
   Future<Map<String, dynamic>?> toggleReaction(String messageId, String reaction) async {
-    final res = await _api.postRequest('/api/v1/chat/message/$messageId/reaction', {
+    final res = await _api.postRequest(AppConstants.chatMessageReactionApi(messageId), {
       'reaction': reaction,
     });
     if (res != null && res.statusCode == 200) {
@@ -110,6 +139,26 @@ class ChatViewModel extends BaseViewModel {
       return list.map((e) => Map<String, dynamic>.from(e as Map)).toList();
     }
     return [];
+  }
+
+  Future<bool> saveContactAlias({
+    String? peerId,
+    String? chatId,
+    required String customName,
+    String? customPhone,
+  }) async {
+    try {
+      final res = await _api.putRequest(AppConstants.chatContactAliasApi, {
+        if (peerId != null && peerId.isNotEmpty) 'peerId': peerId,
+        if (chatId != null && chatId.isNotEmpty) 'chatId': chatId,
+        'customName': customName.trim(),
+        if (customPhone != null && customPhone.trim().isNotEmpty)
+          'customPhone': customPhone.trim(),
+      });
+      return res != null && res.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<int> getUnreadCount() async {
@@ -209,16 +258,64 @@ class ChatViewModel extends BaseViewModel {
   }
 
   Future<bool> clearChat(String chatId) async {
-    final res = await _api.deleteRequest('/api/v1/chat/$chatId/clear');
+    final res = await _api.deleteRequest(AppConstants.chatClearApi(chatId));
     return res != null && res.statusCode == 200;
   }
 
-  Future<bool> updateWallpaper(String chatId, {String? wallpaperUrl, int? wallpaperColor}) async {
-    final payload = <String, dynamic>{};
-    if (wallpaperUrl != null) payload['wallpaperUrl'] = wallpaperUrl;
-    if (wallpaperColor != null) payload['wallpaperColor'] = wallpaperColor;
-    final res = await _api.putRequest('/api/v1/chat/$chatId/wallpaper', payload);
+  Future<bool> deleteChat(String chatId) async {
+    final res = await _api.deleteRequest(AppConstants.chatDeleteApi(chatId));
     return res != null && res.statusCode == 200;
+  }
+
+  Future<bool> setChatPin(String chatId, bool pinned) async {
+    final res = await _api.putRequest(AppConstants.chatPinApi(chatId), {'pinned': pinned});
+    return res != null && res.statusCode == 200;
+  }
+
+  Future<bool> setChatFavorite(String chatId, bool favorite) async {
+    final res = await _api.putRequest(AppConstants.chatFavoriteApi(chatId), {'favorite': favorite});
+    return res != null && res.statusCode == 200;
+  }
+
+  Future<bool> setChatMute(String chatId, bool muted) async {
+    final res = await _api.putRequest(AppConstants.chatMuteApi(chatId), {'muted': muted});
+    return res != null && res.statusCode == 200;
+  }
+
+  Future<Map<String, dynamic>?> exportChat(String chatId) async {
+    final res = await _api.getRequest(AppConstants.chatExportApi(chatId));
+    if (res != null && res.statusCode == 200) {
+      final json = jsonDecode(res.body);
+      return json['data'] is Map ? Map<String, dynamic>.from(json['data']) : null;
+    }
+    return null;
+  }
+
+  Future<bool> updateWallpaper(
+    String chatId, {
+    String? wallpaperUrl,
+    int? wallpaperColor,
+    int? themeIndex,
+  }) async {
+    final payload = <String, dynamic>{
+      'wallpaperUrl': wallpaperUrl,
+      'wallpaperColor': wallpaperColor,
+      'themeIndex': themeIndex ?? 0,
+    };
+    final res = await _api.putRequest(AppConstants.chatWallpaperApi(chatId), payload);
+    return res != null && res.statusCode == 200;
+  }
+
+  Future<List<Map<String, dynamic>>> getBlockedUsers() async {
+    try {
+      final res = await _api.getRequest(AppConstants.userBlockedListApi);
+      if (res != null && res.statusCode == 200) {
+        final json = jsonDecode(res.body);
+        final list = json['data']?['blockedUsers'] as List? ?? [];
+        return list.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+      }
+    } catch (_) {}
+    return [];
   }
 
   Future<bool> blockUser(String userId) async {

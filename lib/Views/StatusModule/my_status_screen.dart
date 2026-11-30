@@ -9,6 +9,7 @@ import 'package:qapp/Views/StatusModule/model/status_vm.dart';
 import 'package:qapp/Views/StatusModule/status_view_screen.dart';
 import 'package:qapp/data/demo_data.dart';
 import 'package:qapp/l10n/app_lang.dart';
+import 'package:qapp/l10n/app_messages.dart';
 import 'package:qapp/theme/app_theme.dart';
 import 'package:qapp/theme/q_route.dart';
 import 'package:qapp/widgets/q_background.dart';
@@ -349,7 +350,7 @@ class _AddStatusScreenState extends State<AddStatusScreen> {
 
     if (_bytes == null && captionText.isEmpty && linkText.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Kripya media, link ya text status enter karein')),
+        SnackBar(content: Text(AppMessages.t('Please enter media, link, or text status'))),
       );
       return;
     }
@@ -409,8 +410,8 @@ class _AddStatusScreenState extends State<AddStatusScreen> {
         setState(() => _busy = false);
         Navigator.of(context).pop();
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Status update ho gaya!'),
+          SnackBar(
+            content: Text(AppMessages.t('Status updated!')),
             backgroundColor: AppColors.accent,
           ),
         );

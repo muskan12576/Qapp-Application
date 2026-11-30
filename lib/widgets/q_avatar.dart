@@ -14,6 +14,7 @@ class QAvatar extends StatelessWidget {
     this.photo,
     this.bytes,
     this.online = false,
+    this.showBirthdayCake = false,
   });
 
   final String name;
@@ -22,6 +23,7 @@ class QAvatar extends StatelessWidget {
   final String? photo;
   final Uint8List? bytes;
   final bool online;
+  final bool showBirthdayCake;
 
   static const _colors = <List<Color>>[
     [Color(0xFF3DDC97), Color(0xFF0E6A58)],
@@ -138,6 +140,24 @@ class QAvatar extends StatelessWidget {
                   ),
                 ),
                 child: PulsingOnlineDot(size: dot, showRing: false),
+              ),
+            ),
+          if (showBirthdayCake)
+            Positioned(
+              right: -2,
+              top: -2,
+              child: Container(
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEC4899),
+                  shape: BoxShape.circle,
+                  border: Border.all(color: Colors.white, width: 1.5),
+                ),
+                child: Icon(
+                  Icons.cake_rounded,
+                  size: (size * 0.28).clamp(11.0, 18.0),
+                  color: Colors.white,
+                ),
               ),
             ),
         ],

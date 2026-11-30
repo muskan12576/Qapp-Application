@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:qapp/Services/chat_socket_service.dart';
 import 'package:qapp/Views/ChatModule/model/chat_vm.dart';
+import 'package:qapp/Views/GroupModule/group_qr_scanner_screen.dart';
+import 'package:qapp/Views/GroupModule/group_qr_sheet.dart';
 import 'package:qapp/Views/GroupModule/model/group_vm.dart';
 import 'package:qapp/data/demo_data.dart';
 import 'package:qapp/l10n/app_lang.dart';
@@ -90,7 +92,7 @@ class _GroupsScreenState extends State<GroupsScreen> with SingleTickerProviderSt
         final lastMsg = g['lastMessage']?['body']?.toString() ?? '$membersCount members';
 
         final existing = ChatBook.instance.threads.firstWhere(
-          (t) => t.chatId == id || (t.phone.isEmpty && t.name == title),
+          (t) => t.chatId == id || (t.isGroup && t.name == title),
           orElse: () {
             final newT = ChatThread(
               chatId: id,
@@ -100,6 +102,7 @@ class _GroupsScreenState extends State<GroupsScreen> with SingleTickerProviderSt
               preview: lastMsg,
               colorIndex: 2,
               phone: '',
+              isGroup: true,
               about: 'Group ($membersCount members)',
               messages: [],
             );
@@ -231,6 +234,18 @@ class _GroupsScreenState extends State<GroupsScreen> with SingleTickerProviderSt
                               fontWeight: FontWeight.w800,
                             ),
                           ),
+                        ),
+                        IconButton(
+                          tooltip: 'Scan Group QR Code',
+                          onPressed: () async {
+                            final joined = await Navigator.of(context).push(
+                              qRoute(const GroupQrScannerScreen()),
+                            );
+                            if (joined != null && mounted) {
+                              _loadGroups();
+                            }
+                          },
+                          icon: const Icon(Icons.qr_code_scanner_rounded, color: AppColors.accent),
                         ),
                         IconButton(
                           onPressed: () {

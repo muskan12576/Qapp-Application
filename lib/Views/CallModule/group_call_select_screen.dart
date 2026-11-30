@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:qapp/Services/chat_socket_service.dart';
 import 'package:qapp/Views/CallModule/group_call_screen.dart';
+import 'package:qapp/Views/CallModule/model/call_vm.dart';
 import 'package:qapp/data/demo_data.dart';
 import 'package:qapp/theme/app_theme.dart';
 import 'package:qapp/theme/q_route.dart';
@@ -40,7 +41,7 @@ class _GroupCallSelectScreenState extends State<GroupCallSelectScreen> {
     });
   }
 
-  void _startGroupCall({required bool isVideo}) {
+  Future<void> _startGroupCall({required bool isVideo}) async {
     if (_selectedContacts.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text("Kam se kam 1 contact select karein")),
@@ -48,7 +49,6 @@ class _GroupCallSelectScreenState extends State<GroupCallSelectScreen> {
       return;
     }
 
-    final roomId = 'group_call_${DateTime.now().millisecondsSinceEpoch}';
     final participantIds = _selectedPeerIds.toList();
     final groupName =
         _selectedContacts.map((c) => c.name).take(3).join(', ') +
@@ -56,20 +56,52 @@ class _GroupCallSelectScreenState extends State<GroupCallSelectScreen> {
             ? ' +${_selectedContacts.length - 3}'
             : '');
 
-    // Notify participants via socket
-    ChatSocketService.instance.initiateAgoraCall(
-      channelName: roomId,
-      callType: isVideo ? 'video' : 'voice',
-      isGroup: true,
-      recipientIds: participantIds,
-      callId: roomId,
-    );
+    String roomId = 'group_call_${DateTime.now().millisecondsSinceEpoch}';
+    String? callId;
+    String? token;
 
+    try {
+      final res = await CallViewModel.instance.initiateGroupCall(
+        recipientIds: participantIds,
+        callType: isVideo ? 'video' : 'voice',
+        groupName: groupName,
+      );
+      if (res != null) {
+        callId = (res['callId'] ?? res['call_id'] ?? res['id'])?.toString();
+        roomId = (res['roomId'] ??
+                res['room_id'] ??
+                res['channelName'] ??
+                callId)
+            ?.toString() ??
+            roomId;
+        token = res['token']?.toString();
+      } else {
+        ChatSocketService.instance.initiateAgoraCall(
+          channelName: roomId,
+          callType: isVideo ? 'video' : 'voice',
+          isGroup: true,
+          recipientIds: participantIds,
+          callId: roomId,
+        );
+      }
+    } catch (_) {
+      ChatSocketService.instance.initiateAgoraCall(
+        channelName: roomId,
+        callType: isVideo ? 'video' : 'voice',
+        isGroup: true,
+        recipientIds: participantIds,
+        callId: roomId,
+      );
+    }
+
+    if (!mounted) return;
     Navigator.of(context).pushReplacement(
       qRoute(
         GroupCallScreen(
           groupName: groupName,
           roomId: roomId,
+          callId: callId,
+          token: token,
           participantIds: participantIds,
           isVideo: isVideo,
         ),
@@ -80,7 +112,7 @@ class _GroupCallSelectScreenState extends State<GroupCallSelectScreen> {
   @override
   Widget build(BuildContext context) {
     final allChats = ChatBook.instance.threads
-        .where((c) => !c.isGroup)
+        .where((c) => !c.isGroup && !c.blocked && !c.blockedByPeer && c.peerId != null)
         .toList();
     final filtered = allChats.where((c) {
       if (_filter.isEmpty) return true;

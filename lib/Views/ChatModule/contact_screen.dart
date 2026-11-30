@@ -1,12 +1,17 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:qapp/Services/chat_socket_service.dart';
 import 'package:qapp/Views/ChatModule/model/chat_vm.dart';
 import 'package:qapp/Views/GroupModule/model/group_vm.dart';
 import 'package:qapp/data/demo_data.dart';
 import 'package:qapp/l10n/app_lang.dart';
 import 'package:qapp/open_chat_file.dart';
+import 'package:qapp/Utills/token_storage.dart';
+import 'package:qapp/Views/CallModule/group_call_screen.dart';
+import 'package:qapp/Views/CallModule/model/call_vm.dart';
 import 'package:qapp/Views/CallModule/video_call_screen.dart';
 import 'package:qapp/Views/CallModule/voice_call_screen.dart';
 import 'package:qapp/theme/app_theme.dart';
@@ -14,7 +19,6 @@ import 'package:qapp/theme/q_route.dart';
 import 'package:qapp/widgets/q_avatar.dart';
 import 'package:qapp/widgets/q_background.dart';
 import 'package:qapp/widgets/chat_media_bubble.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 class ContactScreen extends StatefulWidget {
   const ContactScreen({super.key, required this.thread});
@@ -30,35 +34,68 @@ class _ContactScreenState extends State<ContactScreen> {
 
   List<Map<String, dynamic>> _groupMembers = [];
   bool _loadingMembers = false;
+  String _myGroupRole = 'member';
+  StreamSubscription? _groupSub;
 
   @override
   void initState() {
     super.initState();
+    _myGroupRole = thread.myRole;
     _loadGroupMembers();
+    _groupSub = ChatSocketService.instance.onGroupUpdated.listen((ev) {
+      final gId = ev['groupId']?.toString() ?? ev['chatId']?.toString();
+      if (gId != null && gId == thread.chatId && mounted) {
+        final evName = ev['_event']?.toString();
+        final removedId = ev['userId']?.toString();
+        if (evName == 'group_member_removed' &&
+            removedId == TokenStorage.instance.userId) {
+          _toast('You were removed from ${thread.name}');
+          Navigator.of(context).popUntil((r) => r.isFirst);
+          return;
+        }
+        _loadGroupMembers();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _groupSub?.cancel();
+    super.dispose();
   }
 
   Future<void> _loadGroupMembers() async {
-    if (!thread.isGroup && thread.phone.trim().isNotEmpty) return;
+    if (!thread.isGroup) return;
     final groupId = thread.chatId;
     if (groupId == null || groupId.isEmpty) return;
-    setState(() => _loadingMembers = true);
+    if (mounted) setState(() => _loadingMembers = true);
     try {
       final details = await GroupViewModel.instance.getGroupDetails(groupId);
-      if (details != null && details['members'] is List && mounted) {
-        setState(() {
+      if (details != null && mounted) {
+        final myRole = details['myRole']?.toString();
+        if (myRole != null && myRole.isNotEmpty) {
+          _myGroupRole = myRole;
+          thread.myRole = myRole;
+        }
+        if (details['members'] is List) {
           _groupMembers = List<Map<String, dynamic>>.from(details['members']);
-          _loadingMembers = false;
-        });
+        }
+        setState(() {});
       }
     } catch (_) {
+    } finally {
       if (mounted) setState(() => _loadingMembers = false);
     }
   }
 
   Future<void> _removeMember(Map<String, dynamic> member) async {
-    final memberId = member['id']?.toString() ?? member['userId']?.toString();
+    final memberId = member['userId']?.toString() ?? member['id']?.toString();
     final memberName = member['name']?.toString() ?? 'Member';
     if (memberId == null || thread.chatId == null) return;
+    if (memberId == TokenStorage.instance.userId) {
+      _toast('Use Exit Group to leave the group');
+      return;
+    }
 
     final confirm = await showDialog<bool>(
       context: context,
@@ -105,40 +142,334 @@ class _ContactScreenState extends State<ContactScreen> {
     if (success && mounted) {
       setState(() {
         _groupMembers.removeWhere(
-          (m) => (m['id']?.toString() ?? m['userId']?.toString()) == memberId,
+          (m) => (m['userId']?.toString() ?? m['id']?.toString()) == memberId,
         );
       });
+      ChatBook.instance.ping();
       _toast('$memberName removed from group');
     } else if (mounted) {
-      _toast('Failed to remove member');
+      _toast(GroupViewModel.instance.lastError ?? 'Failed to remove member');
     }
   }
 
-  Future<void> _saveWallpaperPrefs(
-    String? path,
-    int? color,
-    int themeIdx,
-  ) async {
+  Future<void> _openAddMembersSheet() async {
+    if (thread.chatId == null || thread.chatId!.isEmpty) return;
+    final myId = TokenStorage.instance.userId;
+    final existingIds = _groupMembers
+        .map((m) => (m['userId'] ?? m['id'])?.toString() ?? '')
+        .where((id) => id.isNotEmpty)
+        .toSet();
+
+    List<Map<String, dynamic>> peers = [];
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final idKey = thread.chatId ?? thread.peerId ?? thread.phone;
-      if (idKey.isNotEmpty) {
-        if (path != null) {
-          await prefs.setString('qapp_wallpaper_path_$idKey', path);
-        } else {
-          await prefs.remove('qapp_wallpaper_path_$idKey');
-        }
-        if (color != null) {
-          await prefs.setInt('qapp_wallpaper_color_$idKey', color);
-        } else {
-          await prefs.remove('qapp_wallpaper_color_$idKey');
-        }
-        await prefs.setInt('qapp_theme_idx_$idKey', themeIdx);
-      }
+      peers = await ChatViewModel.instance.getPeers();
     } catch (_) {}
+
+    final candidateMap = <String, Map<String, dynamic>>{};
+    for (final p in peers) {
+      final id = p['id']?.toString() ?? '';
+      if (id.isNotEmpty && id != myId && !existingIds.contains(id)) {
+        candidateMap[id] = {
+          'id': id,
+          'name': p['name']?.toString() ?? 'User',
+          'phone': p['phone']?.toString() ?? '',
+          'photo': p['profile_image_url']?.toString() ?? p['photoUrl']?.toString(),
+        };
+      }
+    }
+    for (final t in ChatBook.instance.threads) {
+      final id = t.peerId ?? '';
+      if (!t.isGroup &&
+          id.isNotEmpty &&
+          id != myId &&
+          !existingIds.contains(id) &&
+          !candidateMap.containsKey(id)) {
+        candidateMap[id] = {
+          'id': id,
+          'name': t.name,
+          'phone': t.phone,
+          'photo': t.photo,
+        };
+      }
+    }
+
+    final candidates = candidateMap.values.toList()
+      ..sort((a, b) => (a['name'] as String)
+          .toLowerCase()
+          .compareTo((b['name'] as String).toLowerCase()));
+
+    if (!mounted) return;
+    final selected = <String>{};
+    final searchCtrl = TextEditingController();
+    bool adding = false;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (sheetCtx, setSheet) {
+            final q = searchCtrl.text.trim().toLowerCase();
+            final filtered = q.isEmpty
+                ? candidates
+                : candidates.where((c) {
+                    final n = (c['name'] as String).toLowerCase();
+                    final ph = (c['phone'] as String).toLowerCase();
+                    return n.contains(q) || ph.contains(q);
+                  }).toList();
+
+            return SafeArea(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  14,
+                  16,
+                  16 + MediaQuery.of(sheetCtx).viewInsets.bottom,
+                ),
+                child: SizedBox(
+                  height: MediaQuery.of(sheetCtx).size.height * 0.65,
+                  child: Column(
+                    children: [
+                      Container(
+                        width: 40,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: AppColors.faint.withValues(alpha: 0.35),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.person_add_alt_1_rounded,
+                            color: AppColors.accent,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Add Members',
+                              style: TextStyle(
+                                color: AppColors.ink,
+                                fontSize: 18,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          ElevatedButton(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: AppColors.accent,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                            ),
+                            onPressed: (selected.isEmpty || adding)
+                                ? null
+                                : () async {
+                                    setSheet(() => adding = true);
+                                    final ok = await GroupViewModel.instance
+                                        .addMembers(
+                                          thread.chatId!,
+                                          selected.toList(),
+                                        );
+                                    if (!sheetCtx.mounted) return;
+                                    Navigator.pop(sheetCtx);
+                                    if (ok) {
+                                      await _loadGroupMembers();
+                                      ChatBook.instance.ping();
+                                      if (mounted) {
+                                        _toast(
+                                          '${selected.length} member(s) added',
+                                        );
+                                      }
+                                    } else if (mounted) {
+                                      _toast(
+                                        GroupViewModel.instance.lastError ??
+                                            'Failed to add members',
+                                      );
+                                    }
+                                  },
+                            child: adding
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : Text(
+                                    selected.isEmpty
+                                        ? 'Add'
+                                        : 'Add (${selected.length})',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: searchCtrl,
+                        onChanged: (_) => setSheet(() {}),
+                        style: TextStyle(color: AppColors.ink),
+                        decoration: InputDecoration(
+                          hintText: 'Search contacts...',
+                          hintStyle: TextStyle(color: AppColors.faint),
+                          prefixIcon: Icon(
+                            Icons.search_rounded,
+                            color: AppColors.faint,
+                          ),
+                          filled: true,
+                          fillColor: AppColors.card,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide.none,
+                          ),
+                          contentPadding: const EdgeInsets.symmetric(
+                            vertical: 10,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Expanded(
+                        child: filtered.isEmpty
+                            ? Center(
+                                child: Text(
+                                  candidates.isEmpty
+                                      ? 'All contacts are already in this group'
+                                      : 'No matching contacts',
+                                  style: AppText.subtitle,
+                                ),
+                              )
+                            : ListView.builder(
+                                itemCount: filtered.length,
+                                itemBuilder: (_, idx) {
+                                  final c = filtered[idx];
+                                  final id = c['id'] as String;
+                                  final isSel = selected.contains(id);
+                                  return CheckboxListTile(
+                                    value: isSel,
+                                    activeColor: AppColors.accent,
+                                    onChanged: (v) {
+                                      setSheet(() {
+                                        if (v == true) {
+                                          selected.add(id);
+                                        } else {
+                                          selected.remove(id);
+                                        }
+                                      });
+                                    },
+                                    secondary: QAvatar(
+                                      name: c['name'] as String,
+                                      size: 42,
+                                      colorIndex: idx % 6,
+                                      photo: c['photo'] as String?,
+                                    ),
+                                    title: Text(
+                                      c['name'] as String,
+                                      style: TextStyle(
+                                        color: AppColors.ink,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    subtitle: (c['phone'] as String).isNotEmpty
+                                        ? Text(
+                                            c['phone'] as String,
+                                            style: AppText.subtitle,
+                                          )
+                                        : null,
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+    searchCtrl.dispose();
   }
 
-  void _call(bool video) {
+  Future<void> _leaveGroup() async {
+    if (thread.chatId == null || thread.chatId!.isEmpty) return;
+    if (!await _ask('Exit ${thread.name}?') || !mounted) return;
+    final ok = await GroupViewModel.instance.leaveGroup(thread.chatId!);
+    if (ok && mounted) {
+      final nav = Navigator.of(context);
+      ChatBook.instance.remove(thread);
+      _toast('You left ${thread.name}');
+      nav.pop();
+      if (nav.canPop()) nav.pop();
+    } else if (mounted) {
+      _toast('Failed to exit group');
+    }
+  }
+
+  Future<void> _call(bool video) async {
+    if (thread.blocked) {
+      _toast('Unblock ${thread.name} first to make a call');
+      return;
+    }
+
+    if (thread.isGroup) {
+      if (thread.chatId == null || thread.chatId!.isEmpty) {
+        _toast('Group call unavailable');
+        return;
+      }
+      final details = await GroupViewModel.instance.getGroupDetails(
+        thread.chatId!,
+      );
+      final members = details?['members'] as List? ?? [];
+      final myId = TokenStorage.instance.userId;
+      final recipientIds = members
+          .map((m) => (m['userId'] ?? m['id'])?.toString() ?? '')
+          .where((id) => id.isNotEmpty && id != myId)
+          .toList();
+      if (recipientIds.isEmpty) {
+        _toast('No other group members to call');
+        return;
+      }
+      final res = await CallViewModel.instance.initiateGroupCall(
+        recipientIds: recipientIds,
+        chatId: thread.chatId,
+        callType: video ? 'video' : 'voice',
+        groupName: thread.header,
+      );
+      if (!mounted) return;
+      final callId = (res?['callId'] ?? res?['call_id'] ?? res?['id'])?.toString();
+      final roomId = (res?['roomId'] ??
+              res?['room_id'] ??
+              res?['channelName'] ??
+              callId)
+          ?.toString() ??
+          'qapp_grp_${thread.chatId}';
+      Navigator.of(context).push(
+        qRoute(
+          GroupCallScreen(
+            groupName: thread.header,
+            roomId: roomId,
+            callId: callId,
+            chatId: thread.chatId,
+            participantIds: recipientIds,
+            isVideo: video,
+            token: res?['token']?.toString(),
+          ),
+        ),
+      );
+      return;
+    }
+
     final page = video
         ? VideoCallScreen(
             name: thread.header,
@@ -411,13 +742,33 @@ class _ContactScreenState extends State<ContactScreen> {
                         type: FileType.image,
                       );
                       if (file != null && file.path != null) {
-                        setState(() {
-                          thread.wallpaperPath = file.path;
-                          thread.wallpaperColor = null;
-                        });
-                        _saveWallpaperPrefs(file.path, null, thread.themeIndex);
-                        ChatBook.instance.ping();
-                        _toast('Wallpaper updated from Gallery!');
+                        String finalUrl = file.path!;
+                        try {
+                          // Upload without chatId so it does not post into the chat stream
+                          final bytes = await File(file.path!).readAsBytes();
+                          final uploaded = await ChatViewModel.instance
+                              .uploadMedia(
+                                bytes: bytes,
+                                fileName: file.name,
+                                type: 'image',
+                              );
+                          final url =
+                              uploaded?['file']?['url']?.toString() ??
+                              uploaded?['url']?.toString();
+                          if (url != null && url.isNotEmpty) {
+                            finalUrl = url;
+                          }
+                        } catch (_) {}
+                        await ChatBook.instance.updateWallpaper(
+                          thread,
+                          wallpaperPath: finalUrl,
+                          wallpaperColor: null,
+                          themeIndex: thread.themeIndex,
+                        );
+                        if (mounted) {
+                          setState(() {});
+                          _toast('Wallpaper updated from Gallery!');
+                        }
                       }
                     },
                     child: Padding(
@@ -494,16 +845,18 @@ class _ContactScreenState extends State<ContactScreen> {
                           (thread.wallpaperColor == c.$1 ||
                               (thread.wallpaperColor == null && i == 0));
                       return GestureDetector(
-                        onTap: () {
-                          setState(() {
-                            thread.wallpaperPath = null;
-                            thread.wallpaperColor = c.$1;
-                            thread.themeIndex = i;
-                          });
-                          _saveWallpaperPrefs(null, c.$1, i);
-                          ChatBook.instance.ping();
+                        onTap: () async {
                           Navigator.pop(context);
-                          _toast('Wallpaper color applied');
+                          await ChatBook.instance.updateWallpaper(
+                            thread,
+                            wallpaperPath: null,
+                            wallpaperColor: c.$1,
+                            themeIndex: i,
+                          );
+                          if (mounted) {
+                            setState(() {});
+                            _toast('Wallpaper color applied');
+                          }
                         },
                         child: Container(
                           width: 48,
@@ -552,16 +905,18 @@ class _ContactScreenState extends State<ContactScreen> {
                         'Reset to Default Wallpaper',
                         style: TextStyle(color: AppColors.faint),
                       ),
-                      onPressed: () {
-                        setState(() {
-                          thread.wallpaperPath = null;
-                          thread.wallpaperColor = null;
-                          thread.themeIndex = 0;
-                        });
-                        _saveWallpaperPrefs(null, null, 0);
-                        ChatBook.instance.ping();
+                      onPressed: () async {
                         Navigator.pop(context);
-                        _toast('Wallpaper reset to default');
+                        await ChatBook.instance.updateWallpaper(
+                          thread,
+                          wallpaperPath: null,
+                          wallpaperColor: null,
+                          themeIndex: 0,
+                        );
+                        if (mounted) {
+                          setState(() {});
+                          _toast('Wallpaper reset to default');
+                        }
                       },
                     ),
                   ),
@@ -578,21 +933,32 @@ class _ContactScreenState extends State<ContactScreen> {
 
   Future<void> _export() async {
     final s = S.of(context);
-    final buffer = StringBuffer();
-    buffer.writeln('Qapp Chat Export: ${thread.name}');
-    buffer.writeln(
-      'Date: ${DateTime.now().toLocal().toString().split('.')[0]}',
-    );
-    buffer.writeln('----------------------------------------');
-    for (final message in thread.messages) {
-      final who = message.mine ? s.you : thread.name;
-      final timeStr = message.time ?? '';
-      buffer.writeln('[$timeStr] $who: ${message.text}');
+    String? serverText;
+    if (thread.chatId != null && thread.chatId!.isNotEmpty) {
+      final exported = await ChatViewModel.instance.exportChat(thread.chatId!);
+      serverText = exported?['text']?.toString();
     }
-    buffer.writeln('----------------------------------------');
-    buffer.writeln('Total messages: ${thread.messages.length}');
 
-    final text = buffer.toString();
+    String text;
+    if (serverText != null && serverText.trim().isNotEmpty) {
+      text = serverText;
+    } else {
+      final buffer = StringBuffer();
+      buffer.writeln('Qapp Chat Export: ${thread.name}');
+      buffer.writeln(
+        'Date: ${DateTime.now().toLocal().toString().split('.')[0]}',
+      );
+      buffer.writeln('----------------------------------------');
+      for (final message in thread.messages) {
+        final who = message.mine ? s.you : thread.name;
+        final timeStr = message.time ?? '';
+        buffer.writeln('[$timeStr] $who: ${message.text}');
+      }
+      buffer.writeln('----------------------------------------');
+      buffer.writeln('Total messages: ${thread.messages.length}');
+      text = buffer.toString();
+    }
+
     await Clipboard.setData(ClipboardData(text: text));
 
     try {
@@ -611,26 +977,28 @@ class _ContactScreenState extends State<ContactScreen> {
     if (!await _ask(S.of(context).clearAsk) || !mounted) {
       return;
     }
-    if (thread.chatId != null) {
-      await ChatViewModel.instance.clearChat(thread.chatId!);
-    }
-    thread.messages.clear();
-    thread.preview = '';
-    ChatBook.instance.ping();
+    await ChatBook.instance.clearChat(thread);
+    if (!mounted) return;
     _toast('Chat history cleared');
     Navigator.pop(context);
   }
 
   Future<void> _block() async {
-    if (!await _ask(S.of(context).blockAsk) || !mounted) {
+    final wasBlocked = thread.blocked;
+    final prompt = wasBlocked
+        ? 'Unblock ${thread.name}?'
+        : S.of(context).blockAsk;
+    if (!await _ask(prompt) || !mounted) {
       return;
     }
-    thread.blocked = true;
-    if (thread.peerId != null) {
-      await ChatViewModel.instance.blockUser(thread.peerId!);
-    }
-    ChatBook.instance.ping();
-    _toast('${thread.name} has been blocked');
+    await ChatBook.instance.toggleBlock(thread);
+    if (!mounted) return;
+    setState(() {});
+    _toast(
+      thread.blocked
+          ? '${thread.name} has been blocked'
+          : '${thread.name} has been unblocked',
+    );
     Navigator.pop(context);
   }
 
@@ -857,14 +1225,13 @@ class _ContactScreenState extends State<ContactScreen> {
     if (!await _ask(S.of(context).deleteAsk) || !mounted) {
       return;
     }
-    if (thread.chatId != null) {
-      await ChatViewModel.instance.clearChat(thread.chatId!);
-    }
     final nav = Navigator.of(context);
-    ChatBook.instance.remove(thread);
+    await ChatBook.instance.deleteChat(thread);
     _toast('Chat deleted');
     nav.pop();
-    nav.pop();
+    if (nav.canPop()) {
+      nav.pop();
+    }
   }
 
   @override
@@ -895,9 +1262,9 @@ class _ContactScreenState extends State<ContactScreen> {
                   name: thread.name,
                   size: 112,
                   colorIndex: thread.colorIndex,
-                  photo: thread.photo,
-                  bytes: thread.photoBytes,
-                  online: thread.online,
+                  photo: thread.blocked ? null : thread.photo,
+                  bytes: thread.blocked ? null : thread.photoBytes,
+                  online: thread.blocked ? false : thread.online,
                 ),
               ),
               const SizedBox(height: 12),
@@ -1055,7 +1422,7 @@ class _ContactScreenState extends State<ContactScreen> {
                   ],
                 ),
               ),
-              if (thread.isGroup || thread.phone.trim().isEmpty) ...[
+              if (thread.isGroup) ...[
                 Padding(
                   padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),
                   child: Row(
@@ -1077,10 +1444,51 @@ class _ContactScreenState extends State<ContactScreen> {
                             strokeWidth: 2,
                             color: AppColors.accent,
                           ),
+                        )
+                      else if (_myGroupRole == 'admin' || thread.myRole == 'admin')
+                        TextButton.icon(
+                          onPressed: _openAddMembersSheet,
+                          icon: const Icon(
+                            Icons.person_add_alt_1_rounded,
+                            color: AppColors.accent,
+                            size: 18,
+                          ),
+                          label: const Text(
+                            'Add',
+                            style: TextStyle(
+                              color: AppColors.accent,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
                         ),
                     ],
                   ),
                 ),
+                if (_myGroupRole == 'admin' || thread.myRole == 'admin')
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Material(
+                      color: AppColors.card,
+                      borderRadius: BorderRadius.circular(16),
+                      child: ListTile(
+                        onTap: _openAddMembersSheet,
+                        leading: CircleAvatar(
+                          backgroundColor: AppColors.accent.withValues(alpha: 0.16),
+                          child: const Icon(
+                            Icons.person_add_alt_1_rounded,
+                            color: AppColors.accent,
+                          ),
+                        ),
+                        title: const Text(
+                          'Add members',
+                          style: TextStyle(
+                            color: AppColors.accent,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 if (_groupMembers.isNotEmpty)
                   for (final m in _groupMembers) _buildGroupMemberTile(m)
                 else if (thread.groups.isNotEmpty)
@@ -1130,12 +1538,26 @@ class _ContactScreenState extends State<ContactScreen> {
               ),
               const SizedBox(height: 8),
               _danger(Icons.delete_outline_rounded, s.clearChat, _clear),
-              _danger(Icons.block_rounded, '${s.block} ${thread.name}', _block),
-              _danger(
-                Icons.thumb_down_alt_outlined,
-                '${s.report} ${thread.name}',
-                _report,
-              ),
+              if (thread.isGroup)
+                _danger(
+                  Icons.exit_to_app_rounded,
+                  'Exit Group',
+                  _leaveGroup,
+                ),
+              if (!thread.isGroup) ...[
+                _danger(
+                  thread.blocked ? Icons.lock_open_rounded : Icons.block_rounded,
+                  thread.blocked
+                      ? 'Unblock ${thread.name}'
+                      : '${s.block} ${thread.name}',
+                  _block,
+                ),
+                _danger(
+                  Icons.thumb_down_alt_outlined,
+                  '${s.report} ${thread.name}',
+                  _report,
+                ),
+              ],
               _danger(Icons.delete_forever_rounded, s.deleteChat, _delete),
             ],
           ),
@@ -1219,12 +1641,16 @@ class _ContactScreenState extends State<ContactScreen> {
   }
 
   Widget _buildGroupMemberTile(Map<String, dynamic> member) {
+    final memberId = member['userId']?.toString() ?? member['id']?.toString();
+    final isMe = memberId != null && memberId == TokenStorage.instance.userId;
     final name = member['name']?.toString() ?? 'Member';
     final phone = member['phone']?.toString() ?? '';
     final role = member['role']?.toString() ?? 'member';
     final photo =
         member['photoUrl']?.toString() ?? member['profileImageUrl']?.toString();
     final isAdmin = role == 'admin';
+    final canManage =
+        (_myGroupRole == 'admin' || thread.myRole == 'admin') && !isMe;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -1232,12 +1658,13 @@ class _ContactScreenState extends State<ContactScreen> {
         color: AppColors.card,
         borderRadius: BorderRadius.circular(16),
         child: ListTile(
+          onTap: canManage ? () => _showMemberActions(member) : null,
           leading: QAvatar(name: name, size: 44, colorIndex: 2, photo: photo),
           title: Row(
             children: [
               Expanded(
                 child: Text(
-                  name,
+                  isMe ? '$name (You)' : name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -1270,15 +1697,74 @@ class _ContactScreenState extends State<ContactScreen> {
           subtitle: phone.isNotEmpty
               ? Text(phone, style: AppText.subtitle)
               : null,
-          trailing: IconButton(
-            icon: const Icon(
-              Icons.person_remove_rounded,
-              color: Colors.redAccent,
-              size: 20,
+          trailing: canManage
+              ? IconButton(
+                  icon: const Icon(
+                    Icons.person_remove_rounded,
+                    color: Colors.redAccent,
+                    size: 20,
+                  ),
+                  tooltip: 'Remove member',
+                  onPressed: () => _removeMember(member),
+                )
+              : null,
+        ),
+      ),
+    );
+  }
+
+  void _showMemberActions(Map<String, dynamic> member) {
+    final memberId = member['userId']?.toString() ?? member['id']?.toString();
+    final name = member['name']?.toString() ?? 'Member';
+    final isAdmin = member['role']?.toString() == 'admin';
+    if (memberId == null || thread.chatId == null) return;
+
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 8),
+            ListTile(
+              leading: const Icon(Icons.admin_panel_settings_rounded, color: AppColors.accent),
+              title: Text(
+                isAdmin ? 'Dismiss as Admin' : 'Make Group Admin',
+                style: TextStyle(color: AppColors.ink, fontWeight: FontWeight.w700),
+              ),
+              onTap: () async {
+                Navigator.pop(ctx);
+                final nextRole = isAdmin ? 'member' : 'admin';
+                final ok = await GroupViewModel.instance.setMemberRole(
+                  thread.chatId!,
+                  memberId,
+                  nextRole,
+                );
+                if (ok) {
+                  await _loadGroupMembers();
+                  if (mounted) {
+                    _toast('$name is now ${nextRole == 'admin' ? 'Group Admin' : 'Member'}');
+                  }
+                }
+              },
             ),
-            tooltip: 'Remove member',
-            onPressed: () => _removeMember(member),
-          ),
+            ListTile(
+              leading: const Icon(Icons.person_remove_rounded, color: Colors.redAccent),
+              title: Text(
+                'Remove $name',
+                style: const TextStyle(color: Colors.redAccent, fontWeight: FontWeight.w700),
+              ),
+              onTap: () {
+                Navigator.pop(ctx);
+                _removeMember(member);
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
         ),
       ),
     );

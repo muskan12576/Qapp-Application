@@ -5,6 +5,7 @@ import 'package:qapp/Views/AuthModule/model/auth_vm.dart';
 import 'package:qapp/Utills/token_storage.dart';
 import 'package:qapp/data/demo_data.dart';
 import 'package:qapp/l10n/app_lang.dart';
+import 'package:qapp/l10n/app_messages.dart';
 import 'package:qapp/Views/HomeModule/home_shell.dart';
 import 'package:qapp/theme/app_theme.dart';
 import 'package:qapp/theme/q_route.dart';
@@ -27,6 +28,28 @@ class ProfileScreen extends StatefulWidget {
 class _ProfileScreenState extends State<ProfileScreen> {
   final _name = TextEditingController();
   final _bio = TextEditingController();
+  DateTime? _dob;
+
+  String? get _dobIso {
+    if (_dob == null) return null;
+    final y = _dob!.year.toString().padLeft(4, '0');
+    final m = _dob!.month.toString().padLeft(2, '0');
+    final d = _dob!.day.toString().padLeft(2, '0');
+    return '$y-$m-$d';
+  }
+
+  Future<void> _pickDob() async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _dob ?? DateTime(now.year - 20, now.month, now.day),
+      firstDate: DateTime(1920),
+      lastDate: now,
+    );
+    if (picked != null && mounted) {
+      setState(() => _dob = picked);
+    }
+  }
   Uint8List? _photo;
   bool _busy = false;
   String _error = '';
@@ -58,7 +81,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   Future<void> _finish() async {
     final name = _name.text.trim();
     if (name.length < 2) {
-      setState(() => _error = 'Naam daalo');
+      setState(() => _error = AppMessages.t('Please enter your name'));
       return;
     }
     setState(() {
@@ -70,6 +93,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         setupToken: widget.setupToken,
         name: name,
         about: _bio.text.trim(),
+        dob: _dobIso,
       );
       final nextToken = named['token']?.toString() ?? widget.setupToken;
       final done = _photo == null
@@ -199,6 +223,41 @@ class _ProfileScreenState extends State<ProfileScreen> {
                               ),
                             ),
                           ],
+                        ),
+                        const SizedBox(height: 14),
+                        Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text('Date of Birth (for Birthday Celebration)', style: AppText.subtitle),
+                        ),
+                        const SizedBox(height: 8),
+                        InkWell(
+                          onTap: _pickDob,
+                          borderRadius: BorderRadius.circular(14),
+                          child: Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                            decoration: BoxDecoration(
+                              color: AppColors.surface,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: AppColors.line),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.cake_outlined, color: AppColors.accent, size: 20),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    _dobIso ?? 'Select Date of Birth (YYYY-MM-DD)',
+                                    style: TextStyle(
+                                      color: _dobIso == null ? AppColors.faint : AppColors.ink,
+                                      fontSize: 15,
+                                    ),
+                                  ),
+                                ),
+                                Icon(Icons.calendar_today_rounded, color: AppColors.inkSoft, size: 18),
+                              ],
+                            ),
+                          ),
                         ),
                         const SizedBox(height: 16),
                         Align(

@@ -8,6 +8,7 @@ import 'package:qapp/Utills/app_utils.dart';
 import 'package:qapp/Views/StatusModule/model/status_vm.dart';
 import 'package:qapp/Views/StatusModule/my_status_screen.dart';
 import 'package:qapp/l10n/app_lang.dart';
+import 'package:qapp/l10n/app_messages.dart';
 import 'package:qapp/theme/app_theme.dart';
 import 'package:qapp/theme/q_route.dart';
 import 'package:qapp/widgets/chat_media_bubble.dart';
@@ -444,7 +445,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                         padding: const EdgeInsets.symmetric(vertical: 30),
                         child: Center(
                           child: Text(
-                            'Abhi tak kisi ne nahi dekha',
+                            AppMessages.t('No views yet'),
                             style: TextStyle(
                               color: AppColors.inkSoft,
                               fontSize: 14,
@@ -709,16 +710,16 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                           errorBuilder: (context, error, stackTrace) => Center(
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
-                              children: const [
-                                Icon(
+                              children: [
+                                const Icon(
                                   Icons.broken_image_rounded,
                                   color: Colors.white38,
                                   size: 64,
                                 ),
-                                SizedBox(height: 10),
+                                const SizedBox(height: 10),
                                 Text(
-                                  'Image load nahi hui',
-                                  style: TextStyle(color: Colors.white70),
+                                  AppMessages.t('Failed to load image'),
+                                  style: const TextStyle(color: Colors.white70),
                                 ),
                               ],
                             ),

@@ -12,9 +12,9 @@ class SharedPrefsConstants {
 }
 
 class AppConstants {
-  // static const String baseUrl = "http://192.168.1.4:5000";
-  static const String baseUrl =
-      "https://overcoat-effects-yippee.ngrok-free.dev";
+  static const String baseUrl = "http://192.168.1.9:5000";
+  // static const String baseUrl =
+  //     "https://overcoat-effects-yippee.ngrok-free.dev";
 
   // SMS OTP Provider
   static const String otpAuthKey =
@@ -35,6 +35,7 @@ class AppConstants {
   static const String chatDirect = "/api/v1/chat/direct";
   static const String chatPeers = "/api/v1/chat/peers";
   static const String chatUnreadCount = "/api/v1/chat/unread-count";
+  static const String chatContactAliasApi = "/api/v1/chat/contact-alias";
 
   // Group APIs
   static const String groupApi = "/api/v1/group";
@@ -52,17 +53,69 @@ class AppConstants {
   static const String updateUserPhotoApi = "/api/v1/user/me/photo";
   static const String userBlockApi = "/api/v1/user/block";
   static const String userUnblockApi = "/api/v1/user/unblock";
+  static const String userBlockedListApi = "/api/v1/user/blocked-list";
   static const String userReportApi = "/api/v1/user/report";
   static const String errorReportApi = "/api/v1/error-report";
   static const String deviceTokenApi = "/api/v1/user/device-token";
+  static const String userWarningsApi = "/api/v1/user/warnings";
+  static String userWarningAckApi(String warningId) =>
+      "/api/v1/user/warnings/$warningId/acknowledge";
+
+  // Voice & Video Call APIs
+  static const String voiceCallInitiateApi = "/api/v1/voice-call/initiate";
+  static const String videoCallInitiateApi = "/api/v1/video-call/initiate";
+  static const String groupCallInitiateApi = "/api/v1/voice-call/group-initiate";
+  static const String voiceCallTokenApi = "/api/v1/voice-call/token";
+  static const String videoCallTokenApi = "/api/v1/video-call/token";
+  static const String voiceCallAcceptApi = "/api/v1/voice-call/accept";
+  static const String voiceCallRejectApi = "/api/v1/voice-call/reject";
+  static const String voiceCallEndApi = "/api/v1/voice-call/end";
+  static const String videoCallEndApi = "/api/v1/video-call/end";
+  static const String voiceCallHistoryApi = "/api/v1/voice-call/history";
+  static String voiceCallStatusApi(String callId) =>
+      "/api/v1/voice-call/status/$callId";
+
+  // Call Feedback APIs
+  static const String callFeedbackConfigApi = "/api/call-feedback/config";
+  static const String callFeedbackPendingApi = "/api/call-feedback/pending";
+  static const String callFeedbackMyApi = "/api/call-feedback/my";
+  static const String callFeedbackSubmitApi = "/api/call-feedback";
+  static const String callFeedbackSkipApi = "/api/call-feedback/skip";
+  static const String callFeedbackShownApi = "/api/call-feedback/shown";
+
+  // AI Assistant APIs
+  static const String aiVoiceCommandApi = "/api/v1/ai/voice-command";
+  static const String aiExecuteActionApi = "/api/v1/ai/execute-action";
 
   // Dynamic endpoint builders
   static String chatMessagesApi(String chatId) =>
       "/api/v1/chat/$chatId/messages";
   static String chatReadApi(String chatId) => "/api/v1/chat/$chatId/read";
+  static String chatPinApi(String chatId) => "/api/v1/chat/$chatId/pin";
+  static String chatFavoriteApi(String chatId) =>
+      "/api/v1/chat/$chatId/favorite";
+  static String chatMuteApi(String chatId) => "/api/v1/chat/$chatId/mute";
+  static String chatClearApi(String chatId) => "/api/v1/chat/$chatId/clear";
+  static String chatDeleteApi(String chatId) => "/api/v1/chat/$chatId";
+  static String chatExportApi(String chatId) => "/api/v1/chat/$chatId/export";
+  static String chatWallpaperApi(String chatId) =>
+      "/api/v1/chat/$chatId/wallpaper";
   static String chatMessageApi(String messageId) =>
       "/api/v1/chat/message/$messageId";
+  static String chatMessageHistoryApi(String messageId) =>
+      "/api/v1/chat/message/$messageId/history";
+  static String chatMessageReportEditApi(String messageId) =>
+      "/api/v1/chat/message/$messageId/report-edit";
+  static String chatMessageReactionApi(String messageId) =>
+      "/api/v1/chat/message/$messageId/reaction";
   static String groupDetailsApi(String groupId) => "/api/v1/group/$groupId";
+  static String groupInviteCodeApi(String groupId) =>
+      "/api/v1/group/$groupId/invite-code";
+  static String groupInviteCodeResetApi(String groupId) =>
+      "/api/v1/group/$groupId/invite-code/reset";
+  static String groupPreviewByCodeApi(String code) =>
+      "/api/v1/group/preview-by-code/$code";
+  static const String groupJoinByCodeApi = "/api/v1/group/join-by-code";
   static String groupMembersApi(String groupId) =>
       "/api/v1/group/$groupId/members";
   static String groupLeaveApi(String groupId) => "/api/v1/group/$groupId/leave";
@@ -71,6 +124,8 @@ class AppConstants {
       "/api/v1/status/$statusId/view";
   static String statusViewersApi(String statusId) =>
       "/api/v1/status/$statusId/viewers";
+  static String statusLikeApi(String statusId) =>
+      "/api/v1/status/$statusId/like";
   static String statusDeleteApi(String statusId) => "/api/v1/status/$statusId";
   static String mediaTypeUploadApi(String type) => "/api/v1/media/$type";
 }

@@ -9,6 +9,7 @@ class TtsService {
   final FlutterTts _flutterTts = FlutterTts();
   bool _isInitialized = false;
   bool _isSpeaking = false;
+  int _speakSeq = 0;
 
   bool get isSpeaking => _isSpeaking;
 
@@ -18,12 +19,11 @@ class TtsService {
   Future<void> init() async {
     if (_isInitialized) return;
     try {
-      await _flutterTts.setSpeechRate(0.5);
+      await _flutterTts.setSpeechRate(0.55);
       await _flutterTts.setVolume(1.0);
       await _flutterTts.setPitch(1.0);
       await _flutterTts.awaitSpeakCompletion(true);
 
-      // Check available languages and prefer Hindi / Indian English
       try {
         final languages = await _flutterTts.getLanguages;
         if (languages is List) {
@@ -68,24 +68,33 @@ class TtsService {
 
   Future<void> speak(String text) async {
     if (text.trim().isEmpty) return;
+    final seq = ++_speakSeq;
     await init();
+    if (seq != _speakSeq) return;
     try {
       await _flutterTts.stop();
+      if (seq != _speakSeq) return;
       _isSpeaking = true;
       _speakingController.add(true);
-      await _flutterTts.speak(text.trim());
+      await _flutterTts
+          .speak(text.trim())
+          .timeout(const Duration(seconds: 10), onTimeout: () => null);
     } catch (e) {
       debugPrint('⚠️ [TTS] Speak error: $e');
-      _isSpeaking = false;
-      _speakingController.add(false);
+    } finally {
+      if (seq == _speakSeq) {
+        _isSpeaking = false;
+        _speakingController.add(false);
+      }
     }
   }
 
   Future<void> stop() async {
+    _speakSeq++;
     try {
       await _flutterTts.stop();
-      _isSpeaking = false;
-      _speakingController.add(false);
     } catch (_) {}
+    _isSpeaking = false;
+    _speakingController.add(false);
   }
 }

@@ -1,8 +1,12 @@
 package com.example.qapp
 
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
-import android.media.AudioAttributes
+import kotlin.math.max
+import kotlin.math.roundToInt
 import android.widget.VideoView
 import android.widget.MediaController
 import android.os.Build
@@ -18,6 +22,7 @@ import android.content.pm.PackageManager
 import android.view.View
 import android.widget.FrameLayout
 import android.view.Gravity
+import android.view.WindowManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebChromeClient
@@ -53,6 +58,20 @@ class MainActivity : FlutterActivity() {
     private var audioPath: String? = null
     private var mediaPlayer: MediaPlayer? = null
     private var currentAudioPath: String? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+            )
+        }
+    }
 
     override fun onRequestPermissionsResult(
         requestCode: Int,
@@ -394,19 +413,25 @@ class MainActivity : FlutterActivity() {
                         }
                         player.setOnPreparedListener { mp ->
                             mp.start()
-                            audioChannel.invokeMethod("onAudioPrepared", mapOf("duration" to mp.duration, "path" to path))
+                            runOnUiThread {
+                                audioChannel.invokeMethod("onAudioPrepared", mapOf("duration" to mp.duration, "path" to path))
+                            }
                         }
                         player.setOnCompletionListener { mp ->
                             currentAudioPath = null
                             try { mp.release() } catch (_: Exception) {}
                             if (mediaPlayer == mp) mediaPlayer = null
-                            audioChannel.invokeMethod("onAudioComplete", mapOf("path" to path))
+                            runOnUiThread {
+                                audioChannel.invokeMethod("onAudioComplete", mapOf("path" to path))
+                            }
                         }
                         player.setOnErrorListener { mp, what, extra ->
                             currentAudioPath = null
                             try { mp.release() } catch (_: Exception) {}
                             if (mediaPlayer == mp) mediaPlayer = null
-                            audioChannel.invokeMethod("onAudioError", mapOf("path" to path, "what" to what))
+                            runOnUiThread {
+                                audioChannel.invokeMethod("onAudioError", mapOf("path" to path, "what" to what, "extra" to extra))
+                            }
                             true
                         }
                         player.prepareAsync()
@@ -461,6 +486,66 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "qapp/audio_route")
+            .setMethodCallHandler { call, result ->
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am == null) {
+                    result.success(false)
+                    return@setMethodCallHandler
+                }
+                when (call.method) {
+                    "setSpeakerphone" -> {
+                        val enable = call.argument<Boolean>("enable") ?: true
+                        try {
+                            am.mode = AudioManager.MODE_IN_COMMUNICATION
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                if (enable) {
+                                    val speaker = am.availableCommunicationDevices.firstOrNull {
+                                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                                    }
+                                    if (speaker != null) {
+                                        am.setCommunicationDevice(speaker)
+                                    }
+                                } else {
+                                    am.clearCommunicationDevice()
+                                    val earpiece = am.availableCommunicationDevices.firstOrNull {
+                                        it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                                    }
+                                    if (earpiece != null) {
+                                        am.setCommunicationDevice(earpiece)
+                                    }
+                                }
+                            }
+                            @Suppress("DEPRECATION")
+                            am.isSpeakerphoneOn = enable
+                            if (enable) {
+                                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+                                val curVol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                                val targetVol = max(curVol, (maxVol * 0.92f).roundToInt())
+                                if (targetVol > curVol) {
+                                    am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetVol, 0)
+                                }
+                            }
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "resetAudioRoute" -> {
+                        try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                am.clearCommunicationDevice()
+                            }
+                            @Suppress("DEPRECATION")
+                            am.isSpeakerphoneOn = false
+                            am.mode = AudioManager.MODE_NORMAL
+                        } catch (_: Exception) {}
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
     }
 
     private fun fetchLocation(result: MethodChannel.Result?) {

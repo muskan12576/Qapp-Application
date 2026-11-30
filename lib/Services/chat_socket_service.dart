@@ -4,6 +4,7 @@ import 'package:socket_io_client/socket_io_client.dart' as io;
 import 'package:qapp/Utills/app_constants.dart';
 import 'package:qapp/Utills/token_storage.dart';
 import 'package:qapp/Services/api_service.dart';
+import 'package:qapp/l10n/app_lang.dart';
 
 class ChatSocketService {
   ChatSocketService._() {
@@ -11,6 +12,12 @@ class ChatSocketService {
       debugPrint('⚡ [SOCKET] Token refreshed by API, reconnecting socket...');
       reconnect();
     };
+    AppLang.instance.addListener(() {
+      if (_isConnected) {
+        debugPrint('⚡ [SOCKET] App language changed to ${AppLang.instance.code}, reconnecting socket...');
+        reconnect();
+      }
+    });
   }
   static final ChatSocketService instance = ChatSocketService._();
   io.Socket? _socket;
@@ -19,6 +26,48 @@ class ChatSocketService {
   bool _isRefreshingToken = false;
   DateTime? _lastRefreshAttempt;
   Timer? _reconnectDebounce;
+  final List<String> _recentlyEndedCallIds = [];
+  bool Function(String? callId, String? roomId)? isGroupCallChecker;
+
+  bool _isGroupCallPayload(Map<String, dynamic> map) {
+    if (map['isGroup'] == true || map['isGroup']?.toString() == 'true') {
+      return true;
+    }
+    final cId = map['callId']?.toString();
+    final rId = (map['roomId'] ?? map['channelName'])?.toString();
+    return isGroupCallChecker?.call(cId, rId) ?? false;
+  }
+
+  void clearEndedCall(String? callId, [String? roomId]) {
+    for (final raw in [callId, roomId]) {
+      final s = raw?.toString().trim() ?? '';
+      if (s.isNotEmpty) {
+        _recentlyEndedCallIds.remove(s);
+      }
+    }
+  }
+
+  void _recordEndedCall(dynamic callId, [dynamic roomId]) {
+    for (final raw in [callId, roomId]) {
+      final s = raw?.toString().trim() ?? '';
+      if (s.isNotEmpty && !_recentlyEndedCallIds.contains(s)) {
+        _recentlyEndedCallIds.add(s);
+        if (_recentlyEndedCallIds.length > 50) {
+          _recentlyEndedCallIds.removeAt(0);
+        }
+      }
+    }
+  }
+
+  bool isCallEnded(String? callId, [String? roomId]) {
+    if (callId != null && callId.isNotEmpty && _recentlyEndedCallIds.contains(callId)) {
+      return true;
+    }
+    if (roomId != null && roomId.isNotEmpty && _recentlyEndedCallIds.contains(roomId)) {
+      return true;
+    }
+    return false;
+  }
 
   bool get isConnected => _isConnected;
   io.Socket? get socket => _socket;
@@ -53,6 +102,12 @@ class ChatSocketService {
       StreamController<Map<String, dynamic>>.broadcast();
   final _participantLeftStream =
       StreamController<Map<String, dynamic>>.broadcast();
+  final _groupUpdatedStream =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _accountSuspendedStream =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _systemWarningStream =
+      StreamController<Map<String, dynamic>>.broadcast();
 
   Stream<Map<String, dynamic>> get onMessage => _messageStream.stream;
   Stream<Map<String, dynamic>> get onDelivered => _deliveredStream.stream;
@@ -83,6 +138,12 @@ class ChatSocketService {
       _participantJoinedStream.stream;
   Stream<Map<String, dynamic>> get onParticipantLeft =>
       _participantLeftStream.stream;
+  Stream<Map<String, dynamic>> get onGroupUpdated =>
+      _groupUpdatedStream.stream;
+  Stream<Map<String, dynamic>> get onAccountSuspended =>
+      _accountSuspendedStream.stream;
+  Stream<Map<String, dynamic>> get onSystemWarning =>
+      _systemWarningStream.stream;
 
   Future<void> reconnect() async {
     _reconnectDebounce?.cancel();
@@ -110,15 +171,16 @@ class ChatSocketService {
       disconnect();
 
       final options = io.OptionBuilder()
-          .setTransports(['websocket'])
+          .setTransports(['websocket', 'polling'])
           .enableForceNew()
           .disableMultiplex()
           .enableAutoConnect()
           .enableReconnection()
-          .setReconnectionDelay(3000)
-          .setReconnectionAttempts(5)
-          .setAuth({'token': token})
-          .setQuery({'token': token})
+          .setReconnectionDelay(1500)
+          .setReconnectionDelayMax(5000)
+          .setReconnectionAttempts(999999)
+          .setAuth({'token': token, 'lang': AppLang.instance.code})
+          .setQuery({'token': token, 'lang': AppLang.instance.code})
           .build();
 
       _socket = io.io(AppConstants.baseUrl, options);
@@ -129,6 +191,7 @@ class ChatSocketService {
         debugPrint(
           '⚡ [SOCKET] Connected successfully to: ${AppConstants.baseUrl}',
         );
+        _socket?.emit('user_active', {});
       });
 
       _socket!.onDisconnect((reason) {
@@ -143,6 +206,15 @@ class ChatSocketService {
         debugPrint('⚡ [SOCKET] Connect error: $err');
 
         final errStr = err.toString().toLowerCase();
+        if (errStr.contains('suspended') ||
+            errStr.contains('banned') ||
+            errStr.contains('blocked')) {
+          disconnect();
+          _accountSuspendedStream.add({
+            'reason': 'Your account has been suspended or blocked.',
+          });
+          return;
+        }
         if (errStr.contains('invalid or expired token') ||
             errStr.contains('jwt expired') ||
             errStr.contains('authentication')) {
@@ -263,17 +335,47 @@ class ChatSocketService {
         }
       });
 
+      _socket!.on('account_suspended', (data) {
+        debugPrint('⚡ [SOCKET RECV] account_suspended: $data');
+        if (data is Map) {
+          _accountSuspendedStream.add(Map<String, dynamic>.from(data));
+        } else {
+          _accountSuspendedStream.add({
+            'reason': 'Your account has been suspended or blocked.',
+          });
+        }
+      });
+
+      _socket!.on('system_warning', (data) {
+        debugPrint('⚡ [SOCKET RECV] system_warning: $data');
+        if (data is Map) {
+          _systemWarningStream.add(Map<String, dynamic>.from(data));
+        }
+      });
+
       _socket!.on('incoming_call', (data) {
         debugPrint('⚡ [SOCKET RECV] incoming_call: $data');
         if (data is Map) {
-          _incomingCallStream.add(Map<String, dynamic>.from(data));
+          final map = Map<String, dynamic>.from(data);
+          final resolvedRoom = (map['roomId'] ?? map['room_id'] ?? map['channelName'] ?? map['channel'])?.toString();
+          if (resolvedRoom != null && resolvedRoom.isNotEmpty) {
+            map['roomId'] = resolvedRoom;
+            map['channelName'] = resolvedRoom;
+          }
+          _incomingCallStream.add(map);
         }
       });
 
       _socket!.on('call:incoming', (data) {
         debugPrint('⚡ [SOCKET RECV] call:incoming (Agora): $data');
         if (data is Map) {
-          _incomingCallStream.add(Map<String, dynamic>.from(data));
+          final map = Map<String, dynamic>.from(data);
+          final resolvedRoom = (map['roomId'] ?? map['room_id'] ?? map['channelName'] ?? map['channel'])?.toString();
+          if (resolvedRoom != null && resolvedRoom.isNotEmpty) {
+            map['roomId'] = resolvedRoom;
+            map['channelName'] = resolvedRoom;
+          }
+          _incomingCallStream.add(map);
         }
       });
 
@@ -282,6 +384,11 @@ class ChatSocketService {
         if (data is Map) {
           final map = Map<String, dynamic>.from(data);
           map['isGroup'] = true;
+          final resolvedRoom = (map['roomId'] ?? map['room_id'] ?? map['channelName'] ?? map['channel'])?.toString();
+          if (resolvedRoom != null && resolvedRoom.isNotEmpty) {
+            map['roomId'] = resolvedRoom;
+            map['channelName'] = resolvedRoom;
+          }
           _incomingCallStream.add(map);
         }
       });
@@ -314,8 +421,22 @@ class ChatSocketService {
         }
       });
 
+      _socket!.on('group-call:participant-joined', (data) {
+        debugPrint('⚡ [SOCKET RECV] group-call:participant-joined: $data');
+        if (data is Map) {
+          _participantJoinedStream.add(Map<String, dynamic>.from(data));
+        }
+      });
+
       _socket!.on('call:participant-left', (data) {
         debugPrint('⚡ [SOCKET RECV] call:participant-left (Agora): $data');
+        if (data is Map) {
+          _participantLeftStream.add(Map<String, dynamic>.from(data));
+        }
+      });
+
+      _socket!.on('group-call:participant-left', (data) {
+        debugPrint('⚡ [SOCKET RECV] group-call:participant-left: $data');
         if (data is Map) {
           _participantLeftStream.add(Map<String, dynamic>.from(data));
         }
@@ -324,42 +445,105 @@ class ChatSocketService {
       _socket!.on('call_ended', (data) {
         debugPrint('⚡ [SOCKET RECV] call_ended: $data');
         if (data is Map) {
-          _callEndedStream.add(Map<String, dynamic>.from(data));
+          final map = Map<String, dynamic>.from(data);
+          if (map['participantLeftOnly'] == true || map['leftBy'] != null) {
+            _participantLeftStream.add(map);
+            return;
+          }
+          _recordEndedCall(map['callId'], map['roomId'] ?? map['channelName']);
+          _callEndedStream.add(map);
         }
       });
 
       _socket!.on('call:ended', (data) {
         debugPrint('⚡ [SOCKET RECV] call:ended (Agora): $data');
         if (data is Map) {
-          _callEndedStream.add(Map<String, dynamic>.from(data));
+          final map = Map<String, dynamic>.from(data);
+          if (map['participantLeftOnly'] == true || map['leftBy'] != null) {
+            _participantLeftStream.add(map);
+            return;
+          }
+          _recordEndedCall(map['callId'], map['roomId'] ?? map['channelName']);
+          _callEndedStream.add(map);
+        }
+      });
+
+      _socket!.on('group-call:ended', (data) {
+        debugPrint('⚡ [SOCKET RECV] group-call:ended: $data');
+        if (data is Map) {
+          final map = Map<String, dynamic>.from(data);
+          map['isGroup'] = true;
+          _recordEndedCall(map['callId'], map['roomId'] ?? map['channelName']);
+          _callEndedStream.add(map);
         }
       });
 
       _socket!.on('call_rejected', (data) {
         debugPrint('⚡ [SOCKET RECV] call_rejected: $data');
         if (data is Map) {
-          _callDeclinedStream.add(Map<String, dynamic>.from(data));
+          final map = Map<String, dynamic>.from(data);
+          if (!_isGroupCallPayload(map)) {
+            _recordEndedCall(map['callId'], map['roomId']);
+          }
+          _callDeclinedStream.add(map);
         }
       });
 
       _socket!.on('call:reject', (data) {
         debugPrint('⚡ [SOCKET RECV] call:reject (Agora): $data');
         if (data is Map) {
-          _callDeclinedStream.add(Map<String, dynamic>.from(data));
+          final map = Map<String, dynamic>.from(data);
+          if (!_isGroupCallPayload(map)) {
+            _recordEndedCall(map['callId'], map['roomId']);
+          }
+          _callDeclinedStream.add(map);
         }
       });
 
       _socket!.on('call_declined', (data) {
         debugPrint('⚡ [SOCKET RECV] call_declined: $data');
         if (data is Map) {
-          _callDeclinedStream.add(Map<String, dynamic>.from(data));
+          final map = Map<String, dynamic>.from(data);
+          if (!_isGroupCallPayload(map)) {
+            _recordEndedCall(map['callId'], map['roomId']);
+          }
+          _callDeclinedStream.add(map);
         }
       });
+
+      for (final evName in [
+        'group_created',
+        'group_added',
+        'group_members_added',
+        'group_member_removed',
+        'group_member_left',
+        'group_role_changed',
+        'group_updated',
+      ]) {
+        _socket!.on(evName, (data) {
+          debugPrint('⚡ [SOCKET RECV] $evName: $data');
+          if (data is Map) {
+            final map = Map<String, dynamic>.from(data);
+            map['_event'] = evName;
+            _groupUpdatedStream.add(map);
+          }
+        });
+      }
     } catch (e) {
       debugPrint('⚡ [SOCKET] Error during connect: $e');
     } finally {
       _isConnecting = false;
     }
+  }
+
+  Future<bool> ensureConnected({Duration timeout = const Duration(seconds: 2)}) async {
+    if (_socket != null && _isConnected) return true;
+    await connect();
+    final deadline = DateTime.now().add(timeout);
+    while (!_isConnected && DateTime.now().isBefore(deadline)) {
+      await Future.delayed(const Duration(milliseconds: 100));
+    }
+    return _isConnected;
   }
 
   void joinChat(String chatId) {
@@ -441,48 +625,91 @@ class ChatSocketService {
     });
   }
 
-  void acceptCall({required String callId, required String callerId, String? channelName}) {
-    debugPrint('⚡ [SOCKET EMIT] call_accepted & call:accept: callId=$callId, callerId=$callerId');
+  void acceptCall({
+    required String callId,
+    required String callerId,
+    String? channelName,
+    String? userId,
+    String? userName,
+    bool isGroup = false,
+  }) {
+    final uid = (userId != null && userId.isNotEmpty)
+        ? userId
+        : TokenStorage.instance.userId;
+    final uname = (userName != null && userName.isNotEmpty)
+        ? userName
+        : TokenStorage.instance.name;
+    debugPrint('⚡ [SOCKET EMIT] call_accepted & call:accept: callId=$callId, callerId=$callerId, userId=$uid');
     _socket?.emit('call_accepted', {
       'callId': callId,
       'callerId': callerId,
+      if (uid.isNotEmpty) 'userId': uid,
+      if (uname.isNotEmpty) 'userName': uname,
+      if (isGroup) 'isGroup': true,
+      if (channelName != null) 'roomId': channelName,
+      if (channelName != null) 'channelName': channelName,
     });
     if (channelName != null) {
       _socket?.emit('call:accept', {
         'callId': callId,
         'callerId': callerId,
+        if (uid.isNotEmpty) 'userId': uid,
+        if (uname.isNotEmpty) 'userName': uname,
+        if (isGroup) 'isGroup': true,
         'channelName': channelName,
+        'roomId': channelName,
       });
     }
   }
 
-  void declineCall({required String callId, required String callerId, String? roomId}) {
-    debugPrint('⚡ [SOCKET EMIT] decline_call & call:reject: callId=$callId, callerId=$callerId');
+  void declineCall({
+    required String callId,
+    required String callerId,
+    String? roomId,
+    bool isGroup = false,
+  }) {
+    debugPrint('⚡ [SOCKET EMIT] decline_call & call:reject: callId=$callId, callerId=$callerId, isGroup=$isGroup');
+    if (!isGroup && !isGroupCallCheckerSafe(callId, roomId)) {
+      _recordEndedCall(callId, roomId);
+    }
     _socket?.emit('decline_call', {
       'callId': callId,
       'callerId': callerId,
-      'roomId': roomId,
+      if (roomId != null) 'roomId': roomId,
+      if (isGroup) 'isGroup': true,
     });
     _socket?.emit('call:reject', {
       'callId': callId,
       'callerId': callerId,
+      if (roomId != null) 'roomId': roomId,
+      if (isGroup) 'isGroup': true,
     });
   }
 
-  void endCall({required String callId, String? recipientId, String? callerId, String? roomId, List<String>? targetIds}) {
-    debugPrint('⚡ [SOCKET EMIT] end_call & call:ended: callId=$callId');
-    _socket?.emit('end_call', {
+  bool isGroupCallCheckerSafe(String? callId, String? roomId) {
+    return isGroupCallChecker?.call(callId, roomId) ?? false;
+  }
+
+  void notifyRemoteCallEnded(Map<String, dynamic> data) {
+    _recordEndedCall(data['callId'], data['roomId']);
+    _callEndedStream.add(data);
+  }
+
+  Future<void> endCall({required String callId, String? recipientId, String? callerId, String? roomId, List<String>? targetIds}) async {
+    debugPrint('⚡ [SOCKET EMIT] end_call & call:ended: callId=$callId, roomId=$roomId');
+    _recordEndedCall(callId, roomId);
+    final payload = {
       'callId': callId,
       'recipientId': recipientId,
       'callerId': callerId,
       'roomId': roomId,
-    });
-    _socket?.emit('call:ended', {
-      'callId': callId,
-      'recipientId': recipientId,
-      'callerId': callerId,
       'targetIds': targetIds,
-    });
+    };
+    if (!_isConnected || _socket == null) {
+      await ensureConnected(timeout: const Duration(milliseconds: 900));
+    }
+    _socket?.emit('end_call', payload);
+    _socket?.emit('call:ended', payload);
   }
 
   void initiateAgoraCall({
@@ -529,28 +756,50 @@ class ChatSocketService {
 
   void notifyParticipantJoined({
     required String channelName,
-    required int uid,
+    int uid = 0,
     String? userName,
+    String? userId,
+    String? callId,
+    String? roomId,
+    bool isGroup = true,
     List<String>? participants,
   }) {
-    _socket?.emit('call:participant-joined', {
+    final payload = <String, dynamic>{
       'channelName': channelName,
+      'roomId': roomId ?? channelName,
+      if (callId != null && callId.isNotEmpty) 'callId': callId,
       'uid': uid,
-      'userName': userName,
+      if (userId != null && userId.isNotEmpty) 'userId': userId,
+      if (userName != null && userName.isNotEmpty) 'userName': userName,
+      'isGroup': isGroup,
       'participants': participants ?? [],
-    });
+    };
+    debugPrint('⚡ [SOCKET EMIT] call:participant-joined: $payload');
+    _socket?.emit('call:participant-joined', payload);
   }
 
   void notifyParticipantLeft({
     required String channelName,
-    required int uid,
+    int uid = 0,
+    String? userName,
+    String? userId,
+    String? callId,
+    String? roomId,
+    bool isGroup = true,
     List<String>? participants,
   }) {
-    _socket?.emit('call:participant-left', {
+    final payload = <String, dynamic>{
       'channelName': channelName,
+      'roomId': roomId ?? channelName,
+      if (callId != null && callId.isNotEmpty) 'callId': callId,
       'uid': uid,
+      if (userId != null && userId.isNotEmpty) 'userId': userId,
+      if (userName != null && userName.isNotEmpty) 'userName': userName,
+      'isGroup': isGroup,
       'participants': participants ?? [],
-    });
+    };
+    debugPrint('⚡ [SOCKET EMIT] call:participant-left: $payload');
+    _socket?.emit('call:participant-left', payload);
   }
 
   void notifyBackground() {

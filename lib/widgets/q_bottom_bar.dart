@@ -3,6 +3,8 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:qapp/l10n/app_lang.dart';
 import 'package:qapp/theme/app_theme.dart';
+import 'package:qapp/Utills/token_storage.dart';
+import 'package:qapp/widgets/birthday_celebration.dart';
 import 'package:qapp/widgets/q_avatar.dart';
 
 class QBottomBar extends StatelessWidget {
@@ -149,7 +151,13 @@ class QBottomBar extends StatelessWidget {
                 shape: BoxShape.circle,
                 border: Border.all(color: on ? AppColors.accent : AppColors.line, width: 1.6),
               ),
-              child: QAvatar(name: name, size: 24, bytes: youPhoto, photo: youPhotoUrl),
+              child: QAvatar(
+                name: name,
+                size: 24,
+                bytes: youPhoto,
+                photo: youPhotoUrl,
+                showBirthdayCake: isBirthdayToday(TokenStorage.instance.dob),
+              ),
             ),
             const SizedBox(height: 2),
             Text(

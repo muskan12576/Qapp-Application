@@ -14,6 +14,7 @@ class TokenStorage {
   String phone = '';
   String name = '';
   String about = '';
+  String dob = '';
   String photoUrl = '';
   Map<String, dynamic> user = const {};
 
@@ -30,6 +31,7 @@ class TokenStorage {
     phone = prefs.getString(SharedPrefsConstants.userNumber) ?? '';
     name = prefs.getString(SharedPrefsConstants.userName) ?? '';
     about = prefs.getString(SharedPrefsConstants.userAbout) ?? '';
+    dob = prefs.getString('user_dob') ?? '';
     photoUrl = prefs.getString('user_photo_url') ?? '';
     final raw = prefs.getString(SharedPrefsConstants.userJson);
     if (raw == null || raw.isEmpty) {
@@ -61,6 +63,9 @@ class TokenStorage {
     if (phone != null && phone.isNotEmpty) this.phone = phone;
     name = user['name']?.toString() ?? name;
     about = user['about']?.toString() ?? about;
+    if (user['dob'] != null && user['dob'].toString().isNotEmpty) {
+      dob = user['dob'].toString();
+    }
     final uPhoto = user['profile_image_url']?.toString() ?? user['photoUrl']?.toString() ?? user['photo']?.toString();
     if (uPhoto != null && uPhoto.isNotEmpty) {
       photoUrl = uPhoto;
@@ -71,6 +76,7 @@ class TokenStorage {
     await prefs.setString(SharedPrefsConstants.userNumber, this.phone);
     await prefs.setString(SharedPrefsConstants.userName, name);
     await prefs.setString(SharedPrefsConstants.userAbout, about);
+    await prefs.setString('user_dob', dob);
     await prefs.setString('user_photo_url', photoUrl);
     await prefs.setString(SharedPrefsConstants.userJson, jsonEncode(user));
     debug('SESSION SAVED type=$tokenType');

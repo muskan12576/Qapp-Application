@@ -5,6 +5,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:qapp/data/demo_data.dart';
 import 'package:qapp/Services/chat_audio_service.dart';
 import 'package:qapp/Utills/app_constants.dart';
+import 'package:qapp/l10n/app_messages.dart';
 import 'package:qapp/theme/app_theme.dart';
 
 String resolveMediaUrl(String raw) {
@@ -582,9 +583,9 @@ class _ChatImageBubbleState extends State<ChatImageBubble> {
                   size: 34,
                 ),
                 const SizedBox(height: 6),
-                const Text(
-                  'Image load nahi hui',
-                  style: TextStyle(
+                Text(
+                  AppMessages.t('Failed to load image'),
+                  style: const TextStyle(
                     color: Colors.white70,
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
@@ -809,19 +810,19 @@ class _FullscreenImageViewerState extends State<_FullscreenImageViewer> {
                     size: 52,
                   ),
                   const SizedBox(height: 14),
-                  const Text(
-                    'Image open nahi ho saki',
-                    style: TextStyle(
+                  Text(
+                    AppMessages.t('Unable to open image'),
+                    style: const TextStyle(
                       color: Colors.white,
                       fontSize: 16,
                       fontWeight: FontWeight.bold,
                     ),
                   ),
                   const SizedBox(height: 6),
-                  const Text(
-                    'Server se image load nahi ho payi ya file corrupt ho sakti hai.',
+                  Text(
+                    AppMessages.t('Could not load image from server or file may be corrupted.'),
                     textAlign: TextAlign.center,
-                    style: TextStyle(
+                    style: const TextStyle(
                       color: Colors.white70,
                       fontSize: 12,
                     ),
@@ -890,6 +891,7 @@ class ChatVoiceBubble extends StatelessWidget {
       builder: (context, _) {
         final audio = ChatAudioService.instance;
         final isPlaying = audio.isCurrentPlaying(path);
+        final isLoading = audio.isLoadingPath(path);
         final isCurrent = audio.isCurrent(path);
 
         final currentMs = isCurrent ? audio.positionMs : 0;
@@ -943,11 +945,19 @@ class ChatVoiceBubble extends StatelessWidget {
                       ),
                     ],
                   ),
-                  child: Icon(
-                    isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                    color: Colors.white,
-                    size: 26,
-                  ),
+                  child: isLoading
+                      ? const Padding(
+                          padding: EdgeInsets.all(11),
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : Icon(
+                          isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                          color: Colors.white,
+                          size: 26,
+                        ),
                 ),
               ),
               const SizedBox(width: 10),
@@ -1208,39 +1218,10 @@ class _InAppVideoDialogState extends State<_InAppVideoDialog> {
             ),
           ),
           if (_isLoading)
-            Container(
-              color: Colors.black45,
-              child: Center(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: const [
-                      SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: AppColors.accent,
-                        ),
-                      ),
-                      SizedBox(width: 10),
-                      Text(
-                        'Loading video...',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
+            const Center(
+              child: CircularProgressIndicator(
+                strokeWidth: 2.8,
+                color: AppColors.accent,
               ),
             ),
           SafeArea(

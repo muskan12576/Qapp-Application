@@ -7,6 +7,7 @@ import 'dart:io';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:qapp/Services/network_monitor_service.dart';
 import 'package:qapp/Utills/app_colors.dart';
 import 'package:qapp/Utills/app_constants.dart'
     show AppConstants, SharedPrefsConstants;
@@ -14,6 +15,8 @@ import 'package:qapp/main.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import 'package:qapp/Utills/token_storage.dart';
+import 'package:qapp/l10n/app_lang.dart';
+import 'package:qapp/l10n/app_messages.dart';
 
 // --- API Exceptions ---
 
@@ -46,7 +49,7 @@ class ServerErrorException extends ApiException {
 // --- Base API Service ---
 
 class ApiBaseService {
-  final Duration timeoutDuration = const Duration(seconds: 30);
+  final Duration timeoutDuration = const Duration(seconds: 15);
   final Uuid _uuid = const Uuid();
 
   ApiBaseService();
@@ -62,13 +65,25 @@ class ApiBaseService {
 
   String _resolveUrl(String url) => resolveUrl(url);
 
+  Map<String, String> _langHeaders([Map<String, String>? extra]) {
+    final lang = AppLang.instance.code;
+    return {
+      'x-lang': lang,
+      'Accept-Language': lang,
+      if (extra != null) ...extra,
+    };
+  }
+
   Future<Map<String, String>> getHeaders() async {
     SharedPreferences prefs = await SharedPreferences.getInstance();
     var token = prefs.getString(SharedPrefsConstants.authToken);
     final authValue = (token != null && token.isNotEmpty)
         ? (token.startsWith('Bearer ') ? token : 'Bearer $token')
         : '';
-    return {'Content-Type': 'application/json', 'Authorization': authValue};
+    return _langHeaders({
+      'Content-Type': 'application/json',
+      'Authorization': authValue,
+    });
   }
 
   Future<Map<String, String>> getMultipartHeaders() async {
@@ -77,7 +92,7 @@ class ApiBaseService {
     final authValue = token.isNotEmpty
         ? (token.startsWith('Bearer ') ? token : 'Bearer $token')
         : '';
-    return {'Authorization': authValue};
+    return _langHeaders({'Authorization': authValue});
   }
 
   Future<bool> _isInternetAvailable() async {
@@ -133,7 +148,23 @@ class ApiBaseService {
       case 401:
         throw UnauthorizedException(message, status);
       case 403:
-        throw UnauthorizedException('Access denied', status);
+        final hasSuspendedCode = body is Map &&
+            body['errors'] is List &&
+            (body['errors'] as List).contains('ACCOUNT_SUSPENDED');
+        final msgLower = message.toLowerCase();
+        if (hasSuspendedCode ||
+            msgLower.contains('suspend') ||
+            msgLower.contains('banned')) {
+          onAccountSuspended?.call(
+            message.isNotEmpty
+                ? message
+                : 'Your account has been suspended or blocked.',
+          );
+        }
+        throw UnauthorizedException(
+          message.isNotEmpty ? message : AppMessages.t('Access denied'),
+          status,
+        );
       case 404:
         throw NotFoundException(message, status);
       case 405:
@@ -148,39 +179,17 @@ class ApiBaseService {
     }
   }
 
-  static DateTime? _lastNetworkErrorPopup;
-  static bool _isNetworkDialogOpen = false;
-
   static void showNetworkErrorDialog(String message) {
-    if (_isNetworkDialogOpen) return;
-    final now = DateTime.now();
-    if (_lastNetworkErrorPopup != null &&
-        now.difference(_lastNetworkErrorPopup!).inSeconds < 60) {
-      return;
-    }
-    _isNetworkDialogOpen = true;
-    _lastNetworkErrorPopup = now;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      AppDialog.show(
-        type: DialogType.error,
-        title: "Network Error",
-        message:
-            "Server ya internet se connect nahi ho pa rahe hain. Kripya apna connection check karein.",
-        confirmText: "Theek hai",
-      ).then((_) {
-        _isNetworkDialogOpen = false;
-      }).catchError((_) {
-        _isNetworkDialogOpen = false;
-      });
-    });
+    // Global blocking network popups disabled in favor of NetworkMonitorService top banner.
+    NetworkMonitorService.instance.reportRequestNetworkFailure();
   }
 
   ApiException handleNetworkError(Object e, String method) {
-    showNetworkErrorDialog(e.toString());
+    NetworkMonitorService.instance.reportRequestNetworkFailure();
     if (e is SocketException) {
-      return ApiException('No Internet connection');
+      return ApiException(AppMessages.t('No Internet connection'));
     } else if (e is TimeoutException) {
-      return ApiException('Request timed out');
+      return ApiException(AppMessages.t('Request timed out'));
     } else if (e is HttpException) {
       return ApiException('Failed to perform $method request');
     } else if (e is FormatException) {
@@ -188,13 +197,6 @@ class ApiBaseService {
     } else if (e is ApiException) {
       return e;
     }
-    unawaited(
-      reportError(
-        message: 'Mobile $method Error: $e',
-        service: 'Flutter HTTP',
-        level: 'error',
-      ),
-    );
     return ApiException('Unexpected error: $e');
   }
 
@@ -255,6 +257,7 @@ class ApiBaseService {
 
   static Future<String>? _refreshing;
   static void Function()? onTokenRefreshed;
+  static void Function(String reason)? onAccountSuspended;
 
   Future<String> refreshAccess() => _refreshAccess();
 
@@ -269,13 +272,13 @@ class ApiBaseService {
     if (refreshTok.isEmpty) {
       _log("Refresh token is empty, cannot refresh token");
       throw UnauthorizedException(
-        "Session khatam ho gayi, dubara login karo",
+        AppMessages.t("Session expired. Please log in again"),
         401,
       );
     }
 
     final fullUrl = _resolveUrl(AppConstants.refreshTokenApi);
-    final headers = {'Content-Type': 'application/json'};
+    final headers = _langHeaders({'Content-Type': 'application/json'});
     final body = {'refresh_token': refreshTok};
     final requestId = _uuid.v4();
 
@@ -294,7 +297,7 @@ class ApiBaseService {
         response: null,
         error: '$err',
       );
-      throw ApiException('Token refresh nahi ho paya: $err', 0);
+      throw ApiException('Unable to refresh token: $err', 0);
     }
 
     _logApiCall(
@@ -329,7 +332,7 @@ class ApiBaseService {
     _log("Token refresh failed with status ${response.statusCode}");
     await TokenStorage.instance.clear();
     throw UnauthorizedException(
-      "Session khatam ho gayi, dubara login karo",
+      AppMessages.t("Session expired. Please log in again"),
       401,
     );
   }
@@ -387,8 +390,10 @@ class ApiBaseService {
     }
 
     if (response.statusCode >= 200 && response.statusCode < 300) {
+      NetworkMonitorService.instance.reportRequestSuccess();
       return response;
     } else if (response.statusCode == 400) {
+      NetworkMonitorService.instance.reportRequestSuccess();
       return response;
     } else {
       handleHttpResponse(response);
@@ -415,14 +420,14 @@ class ApiBaseService {
     final uri = Uri.parse(fullUrl).replace(queryParameters: queryParams);
     Map<String, String> headers;
     if (token != null && token.isNotEmpty) {
-      headers = {
+      headers = _langHeaders({
         'Content-Type': 'application/json',
         'Authorization': token.startsWith('Bearer ') ? token : 'Bearer $token',
-      };
+      });
     } else if (sendToken) {
       headers = await getHeaders();
     } else {
-      headers = {'Content-Type': 'application/json'};
+      headers = _langHeaders({'Content-Type': 'application/json'});
     }
     final requestId = _uuid.v4();
     _logApiStart(method: "GET", url: uri.toString(), headers: headers, body: null);
@@ -482,14 +487,14 @@ class ApiBaseService {
     final requestId = _uuid.v4();
     Map<String, String> headers;
     if (token != null && token.isNotEmpty) {
-      headers = {
+      headers = _langHeaders({
         'Content-Type': 'application/json',
         'Authorization': token.startsWith('Bearer ') ? token : 'Bearer $token',
-      };
+      });
     } else if (sendToken) {
       headers = await getHeaders();
     } else {
-      headers = {"Content-Type": "application/json"};
+      headers = _langHeaders({"Content-Type": "application/json"});
     }
     _logApiStart(method: "POST", url: fullUrl, headers: headers, body: body);
 
@@ -607,7 +612,7 @@ class ApiBaseService {
 
     final headers = sendToken
         ? await getHeaders()
-        : {"Content-Type": "application/json"};
+        : _langHeaders({"Content-Type": "application/json"});
     final requestId = _uuid.v4();
     _logApiStart(method: "PUT", url: fullUrl, headers: headers, body: body);
 
@@ -665,7 +670,7 @@ class ApiBaseService {
 
     final headers = sendToken
         ? await getHeaders()
-        : {"Content-Type": "application/json"};
+        : _langHeaders({"Content-Type": "application/json"});
     final requestId = _uuid.v4();
     _logApiStart(method: "PATCH", url: fullUrl, headers: headers, body: body);
 

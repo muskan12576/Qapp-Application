@@ -9,6 +9,7 @@ import 'package:qapp/Views/StatusModule/my_status_screen.dart';
 import 'package:qapp/Views/StatusModule/status_view_screen.dart';
 import 'package:qapp/data/demo_data.dart';
 import 'package:qapp/l10n/app_lang.dart';
+import 'package:qapp/l10n/app_messages.dart';
 import 'package:qapp/theme/app_theme.dart';
 import 'package:qapp/theme/q_route.dart';
 import 'package:qapp/widgets/q_avatar.dart';
@@ -38,8 +39,17 @@ class _StatusScreenState extends State<StatusScreen> {
   @override
   void initState() {
     super.initState();
+    StatusViewModel.instance.addListener(_onVmUpdated);
     _loadPrivacySetting();
     _loadFeed();
+  }
+
+  void _onVmUpdated() {
+    if (!mounted) return;
+    setState(() {
+      _myStatusData = StatusViewModel.instance.myStatus;
+      _othersData = List<Map<String, dynamic>>.from(StatusViewModel.instance.otherStatuses);
+    });
   }
 
   Future<void> _loadPrivacySetting() async {
@@ -195,6 +205,7 @@ class _StatusScreenState extends State<StatusScreen> {
 
   @override
   void dispose() {
+    StatusViewModel.instance.removeListener(_onVmUpdated);
     _statusSub?.cancel();
     _search.dispose();
     _focus.dispose();
@@ -422,7 +433,7 @@ class _StatusScreenState extends State<StatusScreen> {
                         children: [
                           Icon(Icons.amp_stories_rounded, size: 54, color: AppColors.inkSoft.withValues(alpha: 0.4)),
                           const SizedBox(height: 12),
-                          Text('Koi recent status nahi hai', style: AppText.subtitle),
+                          Text(AppMessages.t('No recent status updates'), style: AppText.subtitle),
                         ],
                       ),
                     ),

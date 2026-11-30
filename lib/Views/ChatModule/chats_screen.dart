@@ -10,6 +10,7 @@ import 'package:qapp/Views/StatusModule/my_status_screen.dart';
 import 'package:qapp/Views/StatusModule/status_view_screen.dart';
 import 'package:qapp/data/demo_data.dart';
 import 'package:qapp/l10n/app_lang.dart';
+import 'package:qapp/l10n/app_messages.dart';
 import 'package:qapp/Views/ChatModule/chat_open_screen.dart';
 import 'package:qapp/Views/ChatModule/new_chat_screen.dart';
 import 'package:qapp/Views/AiAssistantModule/ai_assistant_sheet.dart';
@@ -52,9 +53,17 @@ class _ChatsScreenState extends State<ChatsScreen> with SingleTickerProviderStat
       }
     });
 
-    // Real-time activity notifications (likes, message reactions)
+    // Real-time activity notifications (likes, message reactions) - respect mute & block
     _activitySub = ChatSocketService.instance.onActivityNotification.listen((data) {
       if (!mounted) return;
+      final chatId = data['chatId']?.toString();
+      final senderId = data['senderId']?.toString();
+      final isMutedOrBlocked = ChatBook.instance.threads.any((t) =>
+          ((chatId != null && t.chatId == chatId) ||
+              (senderId != null && t.peerId == senderId)) &&
+          (t.muted || t.blocked || t.blockedByPeer));
+      if (isMutedOrBlocked) return;
+
       final title = data['title']?.toString() ?? 'Qapp';
       final body = data['body']?.toString() ?? 'New activity';
       ScaffoldMessenger.of(context).showSnackBar(
@@ -129,9 +138,9 @@ class _ChatsScreenState extends State<ChatsScreen> with SingleTickerProviderStat
       setState(() => _isListeningVoice = false);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Mic permission ya speech service available nahi hai'),
-            duration: Duration(seconds: 2),
+          SnackBar(
+            content: Text(AppMessages.t('Mic permission or speech service is unavailable')),
+            duration: const Duration(seconds: 2),
           ),
         );
       }
@@ -151,8 +160,11 @@ class _ChatsScreenState extends State<ChatsScreen> with SingleTickerProviderStat
             builder: (context, _) {
               final query = _search.text.trim().toLowerCase();
               final everyone = ChatBook.instance.threads;
+              bool isGroupThread(ChatThread thread) => thread.isGroup;
               final unreadCount = everyone.where((thread) => thread.unread > 0).length;
-              final groupCount = everyone.where((thread) => thread.isGroup || thread.phone.trim().isEmpty).length;
+              final groupUnreadCount = everyone
+                  .where((thread) => isGroupThread(thread) && thread.unread > 0)
+                  .length;
               final threads = everyone.where((thread) {
                 final matchesQuery = query.isEmpty ||
                     thread.name.toLowerCase().contains(query) ||
@@ -170,10 +182,10 @@ class _ChatsScreenState extends State<ChatsScreen> with SingleTickerProviderStat
                     return thread.favourite;
                   }
                   if (_chip == 'groups') {
-                    return thread.isGroup || thread.phone.trim().isEmpty;
+                    return isGroupThread(thread);
                   }
                   // In main chats tab ('all' filter), show 1-on-1 chats so duplicate groups don't clutter chats list
-                  if (_chip == 'all' && (thread.isGroup || thread.phone.trim().isEmpty)) {
+                  if (_chip == 'all' && isGroupThread(thread)) {
                     return false;
                   }
                 }
@@ -369,7 +381,7 @@ class _ChatsScreenState extends State<ChatsScreen> with SingleTickerProviderStat
                             _chipButton(s.all, 'all'),
                             _chipButton(s.unread, 'unread', count: unreadCount),
                             _chipButton(s.favourite, 'fav'),
-                            _chipButton(s.groups, 'groups', count: groupCount),
+                            _chipButton(s.groups, 'groups', count: groupUnreadCount),
                           ],
                         ),
                       ),
@@ -795,14 +807,7 @@ void _chatMenu(BuildContext context, ChatThread thread, {VoidCallback? onUpdate}
             }),
             _sheetTile(s.clearChat, Icons.cleaning_services_rounded, () {
               Navigator.pop(sheet);
-              final chatId = thread.chatId;
-              if (chatId != null && chatId.isNotEmpty) {
-                ChatViewModel.instance.clearChat(chatId);
-              }
-              thread.messages.clear();
-              thread.preview = '';
-              thread.unread = 0;
-              ChatBook.instance.ping();
+              ChatBook.instance.clearChat(thread);
               onUpdate?.call();
             }),
             _sheetTile(thread.blocked ? s.unblock : s.block, Icons.block_rounded, () {
@@ -811,12 +816,12 @@ void _chatMenu(BuildContext context, ChatThread thread, {VoidCallback? onUpdate}
                 ChatBook.instance.toggleBlock(thread);
                 onUpdate?.call();
               } else {
-                showBlockReportDialog(context, thread, onBlocked: onUpdate);
+                showWhatsAppBlockDialog(context, thread, onBlocked: onUpdate);
               }
             }),
             _sheetTile(s.deleteChat, Icons.delete_outline_rounded, () {
               Navigator.pop(sheet);
-              ChatBook.instance.remove(thread);
+              ChatBook.instance.deleteChat(thread);
               onUpdate?.call();
             }),
           ],
@@ -890,15 +895,16 @@ class _ChatRow extends StatelessWidget {
         name: thread.name,
         size: hasStatus ? 48 : 52,
         colorIndex: thread.colorIndex,
-        photo: thread.photo,
-        bytes: thread.photoBytes,
-        online: thread.online,
+        photo: (thread.blockedByPeer) ? null : thread.photo,
+        bytes: (thread.blockedByPeer) ? null : thread.photoBytes,
+        online: (!thread.blocked && !thread.blockedByPeer) && thread.online,
       ),
     );
 
     // Subtitle text: typing, last message preview, or live status / last seen
     Widget subtitleWidget;
-    if (thread.isTyping) {
+    final isBlockedEither = thread.blocked || thread.blockedByPeer;
+    if (thread.isTyping && !isBlockedEither) {
       subtitleWidget = Text(
         (thread.isGroup && thread.typingUserName != null && thread.typingUserName!.isNotEmpty)
             ? '${thread.typingUserName} is typing...'
@@ -917,6 +923,12 @@ class _ChatRow extends StatelessWidget {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(color: AppColors.muted, fontSize: 13.5),
+      );
+    } else if (isBlockedEither) {
+      subtitleWidget = Text(
+        thread.blocked ? 'Blocked' : 'Tap to chat',
+        maxLines: 1,
+        style: TextStyle(color: AppColors.faint, fontSize: 13),
       );
     } else {
       if (thread.online) {

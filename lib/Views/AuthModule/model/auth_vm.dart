@@ -3,8 +3,13 @@ import 'dart:developer';
 import 'package:http/http.dart' as http;
 import 'package:qapp/Model/base_view_model.dart';
 import 'package:qapp/Services/api_service.dart';
+import 'package:qapp/Services/chat_socket_service.dart';
+import 'package:qapp/Services/firebase_notification_service.dart';
 import 'package:qapp/Utills/app_constants.dart';
 import 'package:qapp/Utills/token_storage.dart';
+import 'package:qapp/data/demo_data.dart';
+import 'package:qapp/l10n/app_lang.dart';
+import 'package:qapp/l10n/app_messages.dart';
 
 class AuthViewModel extends BaseViewModel {
   AuthViewModel._();
@@ -19,7 +24,7 @@ class AuthViewModel extends BaseViewModel {
         {'phone': phone},
         sendToken: false,
       );
-      if (res == null) throw ApiException('Server tak nahi pahunch sake');
+      if (res == null) throw ApiException(AppMessages.t('Unable to reach the server'));
       final data = _api.handleHttpResponse(res) as Map<String, dynamic>;
       final dataMap = Map<String, dynamic>.from(data['data'] ?? data);
       // SMS API disabled per user request - OTP returned directly for screen display
@@ -36,6 +41,8 @@ class AuthViewModel extends BaseViewModel {
       final headers = {
         'Content-Type': 'application/json',
         'Authorization': phoneToken.startsWith('Bearer ') ? phoneToken : 'Bearer $phoneToken',
+        'x-lang': AppLang.instance.code,
+        'Accept-Language': AppLang.instance.code,
       };
       final res = await http
           .post(
@@ -53,18 +60,25 @@ class AuthViewModel extends BaseViewModel {
     required String setupToken,
     required String name,
     required String about,
+    String? dob,
   }) {
     return _run(() async {
       final fullUrl = _api.resolveUrl(AppConstants.saveNameApi);
       final headers = {
         'Content-Type': 'application/json',
         'Authorization': setupToken.startsWith('Bearer ') ? setupToken : 'Bearer $setupToken',
+        'x-lang': AppLang.instance.code,
+        'Accept-Language': AppLang.instance.code,
       };
       final res = await http
           .post(
             Uri.parse(fullUrl),
             headers: headers,
-            body: jsonEncode({'name': name, 'about': about}),
+            body: jsonEncode({
+              'name': name,
+              'about': about,
+              if (dob != null && dob.trim().isNotEmpty) 'dob': dob.trim(),
+            }),
           )
           .timeout(_api.timeoutDuration);
       final body = _api.handleHttpResponse(res);
@@ -81,6 +95,8 @@ class AuthViewModel extends BaseViewModel {
       final request = http.MultipartRequest('POST', Uri.parse(fullUrl));
       request.headers['Authorization'] =
           setupToken.startsWith('Bearer ') ? setupToken : 'Bearer $setupToken';
+      request.headers['x-lang'] = AppLang.instance.code;
+      request.headers['Accept-Language'] = AppLang.instance.code;
       final png = bytes.length > 4 && bytes[0] == 0x89 && bytes[1] == 0x50;
       request.files.add(http.MultipartFile.fromBytes(
         'photo',
@@ -103,6 +119,8 @@ class AuthViewModel extends BaseViewModel {
         request.headers['Authorization'] =
             token.startsWith('Bearer ') ? token : 'Bearer $token';
       }
+      request.headers['x-lang'] = AppLang.instance.code;
+      request.headers['Accept-Language'] = AppLang.instance.code;
       final png = bytes.length > 4 && bytes[0] == 0x89 && bytes[1] == 0x50;
       request.files.add(http.MultipartFile.fromBytes(
         'photo',
@@ -122,6 +140,8 @@ class AuthViewModel extends BaseViewModel {
       final headers = {
         'Content-Type': 'application/json',
         'Authorization': setupToken.startsWith('Bearer ') ? setupToken : 'Bearer $setupToken',
+        'x-lang': AppLang.instance.code,
+        'Accept-Language': AppLang.instance.code,
       };
       final res = await http
           .post(Uri.parse(fullUrl), headers: headers, body: jsonEncode({}))
@@ -133,8 +153,16 @@ class AuthViewModel extends BaseViewModel {
 
   Future<void> logout() async {
     try {
-      await _api.postRequest(AppConstants.logoutApi, {});
+      final deviceToken = await FirebaseNotificationService.instance.getCurrentToken();
+      await _api.postRequest(
+        AppConstants.logoutApi,
+        {
+          if (deviceToken != null && deviceToken.isNotEmpty) 'deviceToken': deviceToken,
+        },
+      );
     } catch (_) {}
+    ChatSocketService.instance.disconnect();
+    ChatBook.instance.resetOnLogout();
     await TokenStorage.instance.clear();
   }
 

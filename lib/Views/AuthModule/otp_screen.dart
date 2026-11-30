@@ -7,6 +7,7 @@ import 'package:qapp/Views/AuthModule/model/auth_vm.dart';
 import 'package:qapp/Utills/token_storage.dart';
 import 'package:qapp/data/demo_data.dart';
 import 'package:qapp/l10n/app_lang.dart';
+import 'package:qapp/l10n/app_messages.dart';
 import 'package:qapp/Views/HomeModule/home_shell.dart';
 import 'package:qapp/Views/AuthModule/profile_screen.dart';
 import 'package:qapp/theme/app_theme.dart';
@@ -118,7 +119,7 @@ class _OtpScreenState extends State<OtpScreen> {
 
     final code = _controllers.map((item) => item.text).join();
     if (code.length != _count) {
-      setState(() => _error = '6 digit OTP daalo');
+      setState(() => _error = AppMessages.t('Enter 6-digit OTP'));
       return;
     }
     setState(() {

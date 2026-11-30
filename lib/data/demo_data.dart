@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:qapp/Services/chat_socket_service.dart';
@@ -6,7 +7,39 @@ import 'package:qapp/Utills/app_utils.dart';
 import 'package:qapp/Utills/token_storage.dart';
 import 'package:qapp/Views/ChatModule/model/chat_vm.dart';
 
-enum ChatKind { text, image, pdf, doc, audio, video, contact, location }
+enum ChatKind { text, image, pdf, doc, audio, video, contact, location, call, system }
+
+String formatChatPreviewText(
+  String? kindStr,
+  String? body, {
+  String? senderName,
+  bool isGroup = false,
+  bool isMine = false,
+}) {
+  final raw = body ?? '';
+  if (kindStr == 'call' || raw.startsWith('{"type":"call"')) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final isVid = decoded['callType'] == 'video';
+        final status = decoded['status']?.toString() ?? 'ended';
+        final missed = status == 'missed' || status == 'rejected' || status == 'no_answer';
+        if (missed && !isMine) {
+          return isVid ? '📹 Missed video call' : '📞 Missed voice call';
+        }
+        return isVid ? '📹 Video call' : '📞 Voice call';
+      }
+    } catch (_) {}
+    return '📞 Call';
+  }
+  if (kindStr == 'system') {
+    return raw;
+  }
+  if (isGroup && senderName != null && senderName.isNotEmpty && !isMine) {
+    return '$senderName: $raw';
+  }
+  return raw;
+}
 
 enum Tick { sent, delivered, read }
 
@@ -32,6 +65,10 @@ class ChatMessage {
     this.replyText,
     this.deleted = false,
     this.forwarded = false,
+    this.isEdited = false,
+    this.editedAt,
+    this.editCount = 0,
+    this.originalBody,
     this.reactions,
   });
 
@@ -41,7 +78,7 @@ class ChatMessage {
   final String? senderName;
   String? fileUrl;
   String? get mediaUrl => fileUrl;
-  final String text;
+  String text;
   final bool mine;
   String? time;
   DateTime? createdAt;
@@ -56,6 +93,10 @@ class ChatMessage {
   bool starred;
   bool deleted;
   bool forwarded;
+  bool isEdited;
+  DateTime? editedAt;
+  int editCount;
+  String? originalBody;
   Map<String, String>? reactions;
 }
 
@@ -147,9 +188,6 @@ class ShareContact {
   final String? photo;
 }
 
-// No static dummy contacts
-const shareContacts = <ShareContact>[];
-
 class ChatBook extends ChangeNotifier {
   ChatBook._();
 
@@ -158,13 +196,30 @@ class ChatBook extends ChangeNotifier {
   // No static mock threads: starts completely empty, loads only real data from APIs!
   final List<ChatThread> threads = [];
   final List<Map<String, dynamic>> peers = [];
+  final Set<String> _deletingChatIds = {};
+  int _loadEpoch = 0;
 
   void ping() => notifyListeners();
+
+  void resetOnLogout() {
+    _loadEpoch++;
+    _deletingChatIds.clear();
+    threads.clear();
+    peers.clear();
+    notifyListeners();
+  }
 
   bool _liveInitialized = false;
 
   Future<void> loadLiveChats() async {
     try {
+      final epoch = _loadEpoch;
+      if (!TokenStorage.instance.isLoggedIn || TokenStorage.instance.userId.isEmpty) {
+        threads.clear();
+        peers.clear();
+        notifyListeners();
+        return;
+      }
       await ChatSocketService.instance.connect();
 
       if (!_liveInitialized) {
@@ -202,16 +257,17 @@ class ChatBook extends ChangeNotifier {
           }
 
           if (found != null) {
+            final kindStr = msg['kind']?.toString() ?? 'text';
             found.chatId = chatId ?? found.chatId;
-            found.preview =
-                (found.isGroup &&
-                    senderName != null &&
-                    senderName.isNotEmpty &&
-                    !isMine)
-                ? '$senderName: $body'
-                : body;
+            found.preview = formatChatPreviewText(
+              kindStr,
+              body,
+              senderName: senderName,
+              isGroup: found.isGroup,
+              isMine: isMine,
+            );
             found.time = 'Now';
-            if (!isMine) {
+            if (!isMine && kindStr != 'system' && kindStr != 'call') {
               found.unread += 1;
             }
             final serverMsgId = msg['id']?.toString();
@@ -226,16 +282,19 @@ class ChatBook extends ChangeNotifier {
               final fileUrl = rawFile is Map
                   ? (rawFile['url']?.toString() ?? rawFile['path']?.toString())
                   : null;
-              final kindStr = msg['kind']?.toString() ?? 'text';
-              final kind = kindStr == 'image'
-                  ? ChatKind.image
-                  : (kindStr == 'video'
-                        ? ChatKind.video
-                        : (kindStr == 'audio'
-                              ? ChatKind.audio
-                              : (kindStr == 'document'
-                                    ? ChatKind.pdf
-                                    : ChatKind.text)));
+              final kind = kindStr == 'call'
+                  ? ChatKind.call
+                  : (kindStr == 'system'
+                        ? ChatKind.system
+                        : (kindStr == 'image'
+                              ? ChatKind.image
+                              : (kindStr == 'video'
+                                    ? ChatKind.video
+                                    : (kindStr == 'audio'
+                                          ? ChatKind.audio
+                                          : (kindStr == 'document'
+                                                ? ChatKind.pdf
+                                                : ChatKind.text)))));
 
               found.messages.add(
                 ChatMessage(
@@ -343,7 +402,7 @@ class ChatBook extends ChangeNotifier {
         ChatSocketService.instance.onUserOnline.listen((data) {
           final uId = data['userId']?.toString();
           for (final t in threads) {
-            if (t.peerId == uId) {
+            if (t.peerId == uId && !t.blocked && !t.blockedByPeer) {
               t.online = true;
             }
           }
@@ -355,12 +414,100 @@ class ChatBook extends ChangeNotifier {
           for (final t in threads) {
             if (t.peerId == uId) {
               t.online = false;
-              if (data['lastSeen'] != null) {
+              if (!t.blocked && !t.blockedByPeer && data['lastSeen'] != null) {
                 t.lastSeen = DateTime.tryParse(data['lastSeen'].toString());
               }
             }
           }
           notifyListeners();
+        });
+
+        ChatSocketService.instance.socket?.on('user_blocked_you', (data) {
+          if (data is Map) {
+            final blockerId = data['blockerId']?.toString();
+            for (final t in threads) {
+              if (t.peerId == blockerId) {
+                t.blockedByPeer = true;
+                t.online = false;
+                t.lastSeen = null;
+                t.isTyping = false;
+              }
+            }
+            notifyListeners();
+          }
+        });
+
+        ChatSocketService.instance.socket?.on('user_unblocked_you', (data) {
+          if (data is Map) {
+            final blockerId = data['blockerId']?.toString();
+            for (final t in threads) {
+              if (t.peerId == blockerId) {
+                t.blockedByPeer = false;
+              }
+            }
+            notifyListeners();
+          }
+        });
+
+        ChatSocketService.instance.socket?.on('chat:wallpaper_updated', (data) {
+          if (data is Map) {
+            final chatId = data['chatId']?.toString();
+            for (final t in threads) {
+              if (t.chatId == chatId) {
+                final wpUrl = data['wallpaperUrl']?.toString();
+                final wpCol = data['wallpaperColor'];
+                final thIdx = data['themeIndex'];
+                t.wallpaperPath = (wpUrl != null && wpUrl.isNotEmpty) ? wpUrl : null;
+                t.wallpaperColor = wpCol is int
+                    ? wpCol
+                    : (wpCol != null ? int.tryParse(wpCol.toString()) : null);
+                if (thIdx is int) {
+                  t.themeIndex = thIdx;
+                } else if (thIdx != null) {
+                  t.themeIndex = int.tryParse(thIdx.toString()) ?? t.themeIndex;
+                }
+              }
+            }
+            notifyListeners();
+          }
+        });
+
+        ChatSocketService.instance.socket?.on('chat:cleared', (data) {
+          if (data is Map) {
+            final chatId = data['chatId']?.toString();
+            for (final t in threads) {
+              if (t.chatId == chatId) {
+                t.messages.clear();
+                t.preview = '';
+                t.unread = 0;
+              }
+            }
+            notifyListeners();
+          }
+        });
+
+        ChatSocketService.instance.socket?.on('chat:deleted', (data) {
+          if (data is Map) {
+            final chatId = data['chatId']?.toString();
+            threads.removeWhere((t) => t.chatId == chatId);
+            notifyListeners();
+          }
+        });
+
+        ChatSocketService.instance.onGroupUpdated.listen((data) {
+          final evName = data['_event']?.toString();
+          final groupId = data['groupId']?.toString() ?? data['group']?['id']?.toString();
+          final targetUid = data['userId']?.toString();
+          final myUid = TokenStorage.instance.userId;
+          if (evName == 'group_member_removed' &&
+              groupId != null &&
+              targetUid != null &&
+              targetUid == myUid) {
+            threads.removeWhere((t) => t.chatId == groupId);
+            notifyListeners();
+          } else if (evName == 'group_added' || evName == 'group_created') {
+            loadLiveChats();
+          }
         });
       }
 
@@ -373,6 +520,8 @@ class ChatBook extends ChangeNotifier {
 
       for (var i = 0; i < convos.length; i++) {
         final c = convos[i];
+        final cId = c['id']?.toString();
+        if (cId != null && _deletingChatIds.contains(cId)) continue;
         final isGroup = c['kind'] == 'group';
         final peer = c['peer'] as Map<String, dynamic>?;
         final peerId = peer?['id']?.toString();
@@ -401,6 +550,18 @@ class ChatBook extends ChangeNotifier {
           }
         }
 
+        final blockedByMe = peer?['blockedByMe'] == true;
+        final blockedByPeer = peer?['blockedByPeer'] == true;
+
+        final rawPreviewBody = lastMsg?['body']?.toString();
+        final previewText = (rawPreviewBody != null && rawPreviewBody.isNotEmpty)
+            ? formatChatPreviewText(
+                lastMsg?['kind']?.toString(),
+                rawPreviewBody,
+                isMine: lastMsg?['mine'] == true,
+              )
+            : 'Tap to chat';
+
         liveThreads.add(
           ChatThread(
             chatId: c['id']?.toString(),
@@ -409,70 +570,75 @@ class ChatBook extends ChangeNotifier {
             name: c['title']?.toString() ?? 'User',
             header: c['title']?.toString() ?? 'User',
             time: formattedTime,
-            preview: lastMsg?['body']?.toString() ?? 'Tap to chat',
+            preview: previewText,
             colorIndex: i % 5,
             phone: peer?['phone']?.toString() ?? '',
             about: peer?['about']?.toString() ?? '',
             photo: c['photoUrl']?.toString() ?? peer?['photoUrl']?.toString(),
             unread: c['unreadCount'] is int ? c['unreadCount'] as int : 0,
-            online: peer?['isOnline'] == true,
-            lastSeen: peer?['lastSeen'] != null
-                ? DateTime.tryParse(peer!['lastSeen'].toString())
-                : null,
+            online: (blockedByMe || blockedByPeer) ? false : (peer?['isOnline'] == true),
+            lastSeen: (blockedByMe || blockedByPeer)
+                ? null
+                : (peer?['lastSeen'] != null
+                    ? DateTime.tryParse(peer!['lastSeen'].toString())
+                    : null),
             onlyAdminsCanSend: c['onlyAdminsCanSend'] == true,
             myRole: c['myRole']?.toString() ?? 'member',
+            pinned: c['isPinned'] == true,
             favourite: c['isFavorite'] == true,
             muted: c['isMuted'] == true,
-            blocked: peer?['blockedByMe'] == true,
-            blockedByPeer: peer?['blockedByPeer'] == true,
+            blocked: blockedByMe,
+            blockedByPeer: blockedByPeer,
             wallpaperPath: c['wallpaperUrl']?.toString(),
             wallpaperColor: c['wallpaperColor'] is int
                 ? c['wallpaperColor'] as int
                 : (c['wallpaperColor'] != null
                     ? int.tryParse(c['wallpaperColor'].toString())
                     : null),
+            themeIndex: c['themeIndex'] is int
+                ? c['themeIndex'] as int
+                : (int.tryParse(c['themeIndex']?.toString() ?? '') ?? 0),
             messages: [],
           ),
         );
       }
 
       final prefs = await SharedPreferences.getInstance();
-      final pinnedIds = prefs.getStringList('qapp_pinned_chats') ?? [];
-      final blockedIds = prefs.getStringList('qapp_blocked_users') ?? [];
-      final favIds = prefs.getStringList('qapp_favourite_threads') ?? [];
-      final mutedIds = prefs.getStringList('qapp_muted_threads') ?? [];
+      final syncedMuted = <String>[];
+      final syncedBlocked = <String>[];
+      final syncedPinned = <String>[];
+      final syncedFavs = <String>[];
 
       for (final lt in liveThreads) {
         final idKey = lt.chatId ?? lt.peerId ?? lt.phone;
-        final isPinned = pinnedIds.contains(idKey) ||
-            (lt.chatId != null && pinnedIds.contains(lt.chatId)) ||
-            (lt.peerId != null && pinnedIds.contains(lt.peerId)) ||
-            (lt.phone.isNotEmpty && pinnedIds.contains(lt.phone));
-        if (isPinned) {
-          lt.pinned = true;
+
+        if (lt.pinned) {
+          if (lt.chatId != null) syncedPinned.add(lt.chatId!);
+          if (lt.peerId != null) syncedPinned.add(lt.peerId!);
         }
-        if (favIds.contains(idKey)) {
-          lt.favourite = true;
+        if (lt.favourite) {
+          if (lt.chatId != null) syncedFavs.add(lt.chatId!);
+          if (lt.peerId != null) syncedFavs.add(lt.peerId!);
         }
-        if (mutedIds.contains(idKey)) {
-          lt.muted = true;
+        if (lt.muted) {
+          if (lt.chatId != null) syncedMuted.add(lt.chatId!);
+          if (lt.peerId != null) syncedMuted.add(lt.peerId!);
         }
-        if (lt.peerId != null && blockedIds.contains(lt.peerId)) {
-          lt.blocked = true;
+        if (lt.blocked) {
+          if (lt.peerId != null) syncedBlocked.add(lt.peerId!);
+          if (lt.chatId != null) syncedBlocked.add(lt.chatId!);
         }
 
-        // Restore saved wallpaper & theme per chat
-        final wpPath = prefs.getString('qapp_wallpaper_path_$idKey');
-        if (wpPath != null && wpPath.isNotEmpty) {
-          lt.wallpaperPath = wpPath;
+        // Local fallback for wallpaper/theme if backend has none
+        if (lt.wallpaperPath == null && lt.wallpaperColor == null && idKey.isNotEmpty) {
+          final wpPath = prefs.getString('qapp_wallpaper_path_$idKey');
+          final wpColor = prefs.getInt('qapp_wallpaper_color_$idKey');
+          if (wpPath != null && wpPath.isNotEmpty) lt.wallpaperPath = wpPath;
+          if (wpColor != null) lt.wallpaperColor = wpColor;
         }
-        final wpColor = prefs.getInt('qapp_wallpaper_color_$idKey');
-        if (wpColor != null) {
-          lt.wallpaperColor = wpColor;
-        }
-        final thIdx = prefs.getInt('qapp_theme_idx_$idKey');
-        if (thIdx != null) {
-          lt.themeIndex = thIdx;
+        if (lt.themeIndex == 0 && idKey.isNotEmpty) {
+          final thIdx = prefs.getInt('qapp_theme_idx_$idKey');
+          if (thIdx != null) lt.themeIndex = thIdx;
         }
 
         // Restore custom edited contact name and phone
@@ -493,110 +659,285 @@ class ChatBook extends ChangeNotifier {
         for (final existing in threads) {
           if ((lt.chatId != null && existing.chatId == lt.chatId) ||
               (lt.peerId != null && existing.peerId == lt.peerId)) {
-            if (existing.messages.isNotEmpty) {
+            if (existing.messages.isNotEmpty &&
+                lt.preview.isNotEmpty &&
+                lt.preview != 'Tap to chat') {
               lt.messages.clear();
               lt.messages.addAll(existing.messages);
             }
             if (existing.unread == 0) {
               lt.unread = 0;
             }
-            if (existing.pinned) lt.pinned = true;
-            if (existing.favourite) lt.favourite = true;
-            if (existing.muted) lt.muted = true;
-            if (existing.blocked) lt.blocked = true;
-            if (existing.blockedByPeer) lt.blockedByPeer = true;
-            if (existing.wallpaperPath != null) lt.wallpaperPath = existing.wallpaperPath;
-            if (existing.wallpaperColor != null) lt.wallpaperColor = existing.wallpaperColor;
             break;
           }
         }
       }
+
+      await prefs.setStringList('qapp_pinned_chats', syncedPinned.toSet().toList());
+      await prefs.setStringList('qapp_favourite_threads', syncedFavs.toSet().toList());
+      await prefs.setStringList('qapp_muted_threads', syncedMuted.toSet().toList());
+      await prefs.setStringList('qapp_blocked_users', syncedBlocked.toSet().toList());
+
+      if (epoch != _loadEpoch) return;
       threads.clear();
-      threads.addAll(liveThreads);
+      threads.addAll(
+        liveThreads.where((t) => t.chatId == null || !_deletingChatIds.contains(t.chatId)),
+      );
       notifyListeners();
     } catch (err) {
       debugPrint('[ChatBook] Error loading live chats: $err');
     }
   }
 
-  Future<void> togglePin(ChatThread thread) async {
-    thread.pinned = !thread.pinned;
-    notifyListeners(); // Synchronous immediate UI update
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final pinned = prefs.getStringList('qapp_pinned_chats') ?? [];
-      final keys = [
-        if (thread.chatId != null && thread.chatId!.isNotEmpty) thread.chatId!,
-        if (thread.peerId != null && thread.peerId!.isNotEmpty) thread.peerId!,
-        if (thread.phone.isNotEmpty) thread.phone,
-      ];
-      if (thread.pinned) {
-        for (final k in keys) {
-          if (!pinned.contains(k)) pinned.add(k);
-        }
-      } else {
-        for (final k in keys) {
-          pinned.remove(k);
-        }
+  Future<String?> _ensureChatId(ChatThread thread) async {
+    if (thread.chatId != null && thread.chatId!.isNotEmpty) {
+      return thread.chatId;
+    }
+    if (thread.peerId != null && thread.peerId!.isNotEmpty) {
+      final direct = await ChatViewModel.instance.openDirectChat(thread.peerId!);
+      final id = direct?['id']?.toString();
+      if (id != null && id.isNotEmpty) {
+        thread.chatId = id;
+        return id;
       }
-      await prefs.setStringList('qapp_pinned_chats', pinned);
-    } catch (_) {}
+    }
+    return null;
+  }
+
+  Iterable<ChatThread> _matchingThreads(ChatThread thread) {
+    final chatId = thread.chatId;
+    final peerId = thread.peerId;
+    return threads.where(
+      (t) =>
+          identical(t, thread) ||
+          (chatId != null && chatId.isNotEmpty && t.chatId == chatId) ||
+          (!thread.isGroup &&
+              peerId != null &&
+              peerId.isNotEmpty &&
+              t.peerId == peerId),
+    );
+  }
+
+  Future<void> togglePin(ChatThread thread) async {
+    final next = !thread.pinned;
+    thread.pinned = next;
+    for (final t in _matchingThreads(thread)) {
+      t.pinned = next;
+    }
+    notifyListeners();
+    try {
+      final chatId = await _ensureChatId(thread);
+      if (chatId != null) {
+        await ChatViewModel.instance.setChatPin(chatId, next);
+      }
+    } catch (e) {
+      debugPrint('[ChatBook] togglePin error: $e');
+    }
   }
 
   Future<void> toggleFavourite(ChatThread thread) async {
-    thread.favourite = !thread.favourite;
-    notifyListeners(); // Synchronous immediate UI update
+    final next = !thread.favourite;
+    thread.favourite = next;
+    for (final t in _matchingThreads(thread)) {
+      t.favourite = next;
+    }
+    notifyListeners();
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final favs = prefs.getStringList('qapp_favourite_threads') ?? [];
-      final idKey = thread.chatId ?? thread.peerId ?? thread.phone;
-      if (idKey.isNotEmpty) {
-        if (thread.favourite) {
-          if (!favs.contains(idKey)) favs.add(idKey);
-        } else {
-          favs.remove(idKey);
-        }
-        await prefs.setStringList('qapp_favourite_threads', favs);
+      final chatId = await _ensureChatId(thread);
+      if (chatId != null) {
+        await ChatViewModel.instance.setChatFavorite(chatId, next);
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('[ChatBook] toggleFavourite error: $e');
+    }
   }
 
   Future<void> toggleMute(ChatThread thread) async {
-    thread.muted = !thread.muted;
-    notifyListeners(); // Synchronous immediate UI update
+    final next = !thread.muted;
+    thread.muted = next;
+    for (final t in _matchingThreads(thread)) {
+      t.muted = next;
+    }
+    notifyListeners();
     try {
       final prefs = await SharedPreferences.getInstance();
       final muted = prefs.getStringList('qapp_muted_threads') ?? [];
+      final keys = [
+        if (thread.chatId != null && thread.chatId!.isNotEmpty) thread.chatId!,
+        if (thread.peerId != null && thread.peerId!.isNotEmpty) thread.peerId!,
+      ];
+      if (thread.muted) {
+        for (final k in keys) {
+          if (!muted.contains(k)) muted.add(k);
+        }
+      } else {
+        for (final k in keys) {
+          muted.remove(k);
+        }
+      }
+      await prefs.setStringList('qapp_muted_threads', muted);
+
+      final chatId = await _ensureChatId(thread);
+      if (chatId != null) {
+        await ChatViewModel.instance.setChatMute(chatId, thread.muted);
+      }
+    } catch (e) {
+      debugPrint('[ChatBook] toggleMute error: $e');
+    }
+  }
+
+  Future<void> clearChat(ChatThread thread) async {
+    final chatId = thread.chatId;
+    final peerId = thread.peerId;
+    thread.messages.clear();
+    thread.preview = '';
+    thread.time = '';
+    thread.unread = 0;
+    for (final t in threads) {
+      if (identical(t, thread) ||
+          (chatId != null && chatId.isNotEmpty && t.chatId == chatId) ||
+          (!thread.isGroup &&
+              peerId != null &&
+              peerId.isNotEmpty &&
+              t.peerId == peerId)) {
+        t.messages.clear();
+        t.preview = '';
+        t.time = '';
+        t.unread = 0;
+      }
+    }
+    notifyListeners();
+    try {
+      if (chatId != null && chatId.isNotEmpty) {
+        await ChatViewModel.instance.clearChat(chatId);
+      }
+    } catch (e) {
+      debugPrint('[ChatBook] clearChat error: $e');
+    }
+  }
+
+  Future<void> deleteChat(ChatThread thread) async {
+    final chatId = thread.chatId;
+    final peerId = thread.peerId;
+    _loadEpoch++;
+    thread.messages.clear();
+    thread.preview = '';
+    thread.time = '';
+    thread.unread = 0;
+    if (chatId != null && chatId.isNotEmpty) {
+      _deletingChatIds.add(chatId);
+    }
+    threads.removeWhere(
+      (t) =>
+          identical(t, thread) ||
+          (chatId != null && chatId.isNotEmpty && t.chatId == chatId) ||
+          (!thread.isGroup &&
+              peerId != null &&
+              peerId.isNotEmpty &&
+              t.peerId == peerId),
+    );
+    notifyListeners();
+    try {
+      if (chatId != null && chatId.isNotEmpty) {
+        await ChatViewModel.instance.deleteChat(chatId);
+      }
+    } catch (e) {
+      debugPrint('[ChatBook] deleteChat error: $e');
+    } finally {
+      if (chatId != null && chatId.isNotEmpty) {
+        _deletingChatIds.remove(chatId);
+      }
+    }
+  }
+
+  Future<void> updateWallpaper(
+    ChatThread thread, {
+    String? wallpaperPath,
+    int? wallpaperColor,
+    int? themeIndex,
+  }) async {
+    thread.wallpaperPath = wallpaperPath;
+    thread.wallpaperColor = wallpaperColor;
+    if (themeIndex != null) {
+      thread.themeIndex = themeIndex;
+    }
+    for (final t in _matchingThreads(thread)) {
+      t.wallpaperPath = wallpaperPath;
+      t.wallpaperColor = wallpaperColor;
+      if (themeIndex != null) {
+        t.themeIndex = themeIndex;
+      }
+    }
+    notifyListeners();
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
       final idKey = thread.chatId ?? thread.peerId ?? thread.phone;
       if (idKey.isNotEmpty) {
-        if (thread.muted) {
-          if (!muted.contains(idKey)) muted.add(idKey);
+        if (wallpaperPath != null && wallpaperPath.isNotEmpty) {
+          await prefs.setString('qapp_wallpaper_path_$idKey', wallpaperPath);
         } else {
-          muted.remove(idKey);
+          await prefs.remove('qapp_wallpaper_path_$idKey');
         }
-        await prefs.setStringList('qapp_muted_threads', muted);
+        if (wallpaperColor != null) {
+          await prefs.setInt('qapp_wallpaper_color_$idKey', wallpaperColor);
+        } else {
+          await prefs.remove('qapp_wallpaper_color_$idKey');
+        }
+        await prefs.setInt('qapp_theme_idx_$idKey', thread.themeIndex);
       }
-    } catch (_) {}
+
+      final chatId = await _ensureChatId(thread);
+      if (chatId != null) {
+        await ChatViewModel.instance.updateWallpaper(
+          chatId,
+          wallpaperUrl: wallpaperPath,
+          wallpaperColor: wallpaperColor,
+          themeIndex: thread.themeIndex,
+        );
+      }
+    } catch (e) {
+      debugPrint('[ChatBook] updateWallpaper error: $e');
+    }
   }
 
   Future<void> toggleBlock(ChatThread thread) async {
-    thread.blocked = !thread.blocked;
-    notifyListeners(); // Synchronous immediate UI update
+    final next = !thread.blocked;
+    thread.blocked = next;
+    if (next) {
+      thread.online = false;
+      thread.lastSeen = null;
+      thread.isTyping = false;
+    }
+    for (final t in _matchingThreads(thread)) {
+      t.blocked = next;
+      if (next) {
+        t.online = false;
+        t.lastSeen = null;
+        t.isTyping = false;
+      }
+    }
+    notifyListeners();
     try {
       if (thread.peerId != null) {
         final prefs = await SharedPreferences.getInstance();
-        final blocked = threads
-            .where((t) => t.blocked && t.peerId != null)
-            .map((t) => t.peerId!)
-            .toList();
-        await prefs.setStringList('qapp_blocked_users', blocked);
+        final blocked = <String>[];
+        for (final t in threads) {
+          if (t.blocked) {
+            if (t.peerId != null) blocked.add(t.peerId!);
+            if (t.chatId != null) blocked.add(t.chatId!);
+          }
+        }
+        await prefs.setStringList('qapp_blocked_users', blocked.toSet().toList());
         if (thread.blocked) {
           await ChatViewModel.instance.blockUser(thread.peerId!);
         } else {
           await ChatViewModel.instance.unblockUser(thread.peerId!);
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('[ChatBook] toggleBlock error: $e');
+    }
     notifyListeners();
   }
 
@@ -610,47 +951,6 @@ class ChatBook extends ChangeNotifier {
     notifyListeners();
   }
 }
-
-class DemoPerson {
-  const DemoPerson(this.name, this.colorIndex, {this.photo, this.caption = ''});
-
-  final String name;
-  final int colorIndex;
-  final String? photo;
-  final String caption;
-}
-
-class StatusUpdate {
-  StatusUpdate({required this.caption, required this.time, this.bytes});
-
-  final String caption;
-  final String time;
-  final Uint8List? bytes;
-}
-
-class StatusBook extends ChangeNotifier {
-  StatusBook._();
-
-  static final StatusBook instance = StatusBook._();
-
-  final List<StatusUpdate> mine = [];
-
-  void add(StatusUpdate update) {
-    mine.insert(0, update);
-    notifyListeners();
-  }
-}
-
-class DemoCall {
-  const DemoCall(this.name, this.time);
-
-  final String name;
-  final String time;
-}
-
-// No static mock friends or call history
-const statusFriends = <DemoPerson>[];
-const callHistory = <DemoCall>[];
 
 ChatThread? threadFor(String name) {
   for (final thread in ChatBook.instance.threads) {

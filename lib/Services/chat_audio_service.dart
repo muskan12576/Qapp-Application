@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
+import 'package:qapp/Utills/app_constants.dart';
+import 'package:qapp/Utills/token_storage.dart';
 
 class ChatAudioService extends ChangeNotifier {
   ChatAudioService._() {
@@ -12,6 +15,7 @@ class ChatAudioService extends ChangeNotifier {
   static const _channel = MethodChannel('qapp/audio');
 
   String? _currentPath;
+  String? _loadingPath;
   bool _isPlaying = false;
   int _positionMs = 0;
   int _durationMs = 0;
@@ -23,6 +27,8 @@ class ChatAudioService extends ChangeNotifier {
   int get durationMs => _durationMs;
   int get currentPosition => _positionMs;
   int get totalDuration => _durationMs;
+
+  bool isLoadingPath(String? path) => path != null && _loadingPath == path;
 
   bool isCurrentPlaying(String? path) {
     if (path == null || _currentPath == null) return false;
@@ -55,6 +61,42 @@ class ChatAudioService extends ChangeNotifier {
     }
   }
 
+  String _normalizeUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    if (trimmed.startsWith('/uploads/') || trimmed.startsWith('uploads/')) {
+      final base = AppConstants.baseUrl.replaceAll(RegExp(r'/+$'), '');
+      final path = trimmed.startsWith('/') ? trimmed : '/$trimmed';
+      return '$base$path';
+    }
+    return trimmed;
+  }
+
+  Future<String> _resolvePlayablePath(String pathOrUrl) async {
+    final normalized = _normalizeUrl(pathOrUrl);
+    if (!normalized.startsWith('http://') && !normalized.startsWith('https://')) {
+      return normalized;
+    }
+    final uri = Uri.parse(normalized);
+    final rawName = uri.pathSegments.isNotEmpty ? uri.pathSegments.last : 'voice.m4a';
+    final safeName = rawName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    final cachedFile = File('${Directory.systemTemp.path}/qapp_audio_$safeName');
+    if (await cachedFile.exists() && await cachedFile.length() > 0) {
+      return cachedFile.path;
+    }
+    final token = await TokenStorage.getAccessToken();
+    final headers = <String, String>{};
+    if (token != null && token.isNotEmpty) {
+      headers['Authorization'] = token.startsWith('Bearer ') ? token : 'Bearer $token';
+    }
+    final resp = await http.get(uri, headers: headers).timeout(const Duration(seconds: 25));
+    if (resp.statusCode >= 200 && resp.statusCode < 300 && resp.bodyBytes.isNotEmpty) {
+      await cachedFile.writeAsBytes(resp.bodyBytes, flush: true);
+      return cachedFile.path;
+    }
+    return normalized;
+  }
+
   Future<void> play(String pathOrUrl) async {
     if (pathOrUrl.isEmpty) return;
 
@@ -71,8 +113,14 @@ class ChatAudioService extends ChangeNotifier {
     }
 
     try {
+      _loadingPath = pathOrUrl;
+      notifyListeners();
+      final playable = await _resolvePlayablePath(pathOrUrl);
+      _loadingPath = null;
+      if (_currentPath != pathOrUrl) return;
+
       if (Platform.isAndroid) {
-        final res = await _channel.invokeMethod<Map>('play', {'path': pathOrUrl});
+        final res = await _channel.invokeMethod<Map>('play', {'path': playable});
         _isPlaying = true;
         if (res != null && res['duration'] is int) {
           _durationMs = res['duration'] as int;
@@ -86,6 +134,7 @@ class ChatAudioService extends ChangeNotifier {
       notifyListeners();
     } catch (e) {
       debugPrint('⚡ [AUDIO PLAYER] Error playing: $e');
+      _loadingPath = null;
       _isPlaying = false;
       _stopPoller();
       notifyListeners();

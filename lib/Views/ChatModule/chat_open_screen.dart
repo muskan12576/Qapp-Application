@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -15,10 +16,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:qapp/Utills/app_utils.dart';
 import 'package:qapp/Utills/token_storage.dart';
+import 'package:qapp/Views/CallModule/group_call_screen.dart';
+import 'package:qapp/Views/CallModule/model/call_vm.dart';
 import 'package:qapp/Views/CallModule/video_call_screen.dart';
 import 'package:qapp/Views/CallModule/voice_call_screen.dart';
 import 'package:qapp/Views/ChatModule/contact_screen.dart';
+import 'package:qapp/Views/GroupModule/group_qr_sheet.dart';
+import 'package:qapp/widgets/message_edit_history_sheet.dart';
 import 'package:qapp/Views/ChatModule/model/chat_vm.dart';
+import 'package:qapp/Views/GroupModule/model/group_vm.dart';
 import 'package:qapp/data/demo_data.dart';
 import 'package:qapp/l10n/app_lang.dart';
 import 'package:qapp/open_chat_file.dart';
@@ -138,7 +144,9 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
       final rawMsgs = await ChatViewModel.instance.getMessages(chatId);
       final prefs = await SharedPreferences.getInstance();
       final idKey = thread.chatId ?? thread.peerId ?? thread.phone;
-      if (idKey.isNotEmpty) {
+      if (idKey.isNotEmpty &&
+          thread.wallpaperPath == null &&
+          thread.wallpaperColor == null) {
         final savedWp = prefs.getString('qapp_wallpaper_path_$idKey');
         final savedColor = prefs.getInt('qapp_wallpaper_color_$idKey');
         final savedTheme = prefs.getInt('qapp_theme_idx_$idKey');
@@ -148,13 +156,13 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
         if (savedColor != null) {
           thread.wallpaperColor = savedColor;
         }
-        if (savedTheme != null) {
+        if (savedTheme != null && thread.themeIndex == 0) {
           thread.themeIndex = savedTheme;
         }
       }
 
       final starredKeys = prefs.getStringList('qapp_starred_messages') ?? [];
-      if (mounted && rawMsgs.isNotEmpty) {
+      if (mounted) {
         setState(() {
           thread.messages.clear();
           for (final m in rawMsgs) {
@@ -180,7 +188,11 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                     m['url']?.toString());
 
             ChatKind kind = ChatKind.text;
-            if (kindStr == 'audio' ||
+            if (kindStr == 'call' || body.startsWith('{"type":"call"')) {
+              kind = ChatKind.call;
+            } else if (kindStr == 'system') {
+              kind = ChatKind.system;
+            } else if (kindStr == 'audio' ||
                 isAudioUrl(body) ||
                 (fileUrl != null && isAudioUrl(fileUrl))) {
               kind = ChatKind.audio;
@@ -243,6 +255,12 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                   m['id']?.toString() ?? m['clientId']?.toString() ?? '',
                 ),
                 forwarded: m['forwarded'] == true,
+                isEdited: m['isEdited'] == true || m['editedAt'] != null,
+                editedAt: m['editedAt'] != null
+                    ? DateTime.tryParse(m['editedAt'].toString())
+                    : null,
+                editCount: (m['editCount'] as num?)?.toInt() ?? 0,
+                originalBody: m['originalBody']?.toString(),
                 reactions: reactionsMap,
               ),
             );
@@ -300,7 +318,11 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
               msg['url']?.toString());
 
       ChatKind kind = ChatKind.text;
-      if (kindStr == 'audio' ||
+      if (kindStr == 'call' || body.startsWith('{"type":"call"')) {
+        kind = ChatKind.call;
+      } else if (kindStr == 'system') {
+        kind = ChatKind.system;
+      } else if (kindStr == 'audio' ||
           isAudioUrl(body) ||
           (fileUrl != null && isAudioUrl(fileUrl))) {
         kind = ChatKind.audio;
@@ -488,47 +510,13 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
       }
     });
 
-    ChatSocketService.instance.socket?.on('user_blocked_you', (data) {
-      if (data is Map && data['blockerId'] == thread.peerId && mounted) {
-        setState(() => thread.blockedByPeer = true);
-        ChatBook.instance.ping();
-      }
-    });
-
-    ChatSocketService.instance.socket?.on('user_unblocked_you', (data) {
-      if (data is Map && data['blockerId'] == thread.peerId && mounted) {
-        setState(() => thread.blockedByPeer = false);
-        ChatBook.instance.ping();
-      }
-    });
-
-    ChatSocketService.instance.socket?.on('chat:wallpaper_updated', (data) {
-      if (data is Map &&
-          data['chatId']?.toString() == thread.chatId &&
-          mounted) {
-        setState(() {
-          if (data['wallpaperUrl'] != null &&
-              data['wallpaperUrl'].toString().isNotEmpty) {
-            thread.wallpaperPath = data['wallpaperUrl'].toString();
-            thread.wallpaperColor = null;
-          } else if (data['wallpaperColor'] != null) {
-            final colVal = data['wallpaperColor'];
-            thread.wallpaperColor = colVal is int
-                ? colVal
-                : int.tryParse(colVal.toString());
-            thread.wallpaperPath = null;
-          } else {
-            thread.wallpaperPath = null;
-            thread.wallpaperColor = null;
-          }
-        });
-        ChatBook.instance.ping();
-      }
-    });
-
     _onlineSub = ChatSocketService.instance.onUserOnline.listen((data) {
       final userId = data['userId']?.toString();
-      if (thread.peerId != null && thread.peerId == userId && mounted) {
+      if (thread.peerId != null &&
+          thread.peerId == userId &&
+          !thread.blocked &&
+          !thread.blockedByPeer &&
+          mounted) {
         setState(() {
           thread.online = true;
         });
@@ -954,6 +942,16 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
   void _headerAction(String value) {
     final thread = widget.thread;
     switch (value) {
+      case 'group_qr':
+        if (thread.chatId != null && thread.chatId!.isNotEmpty) {
+          GroupQrSheet.show(
+            context,
+            groupId: thread.chatId!,
+            groupTitle: thread.header,
+            isAdmin: true,
+          );
+        }
+        return;
       case 'edit_contact':
         _showEditContactDialog();
         return;
@@ -976,21 +974,178 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
         return;
       case 'block':
         if (thread.blocked) {
-          final peerId = thread.peerId;
-          if (peerId != null) ChatViewModel.instance.unblockUser(peerId);
-          setState(() => thread.blocked = false);
+          _confirmUnblock(thread);
         } else {
-          _showBlockReportDialog(thread);
-          return;
+          showWhatsAppBlockDialog(
+            context,
+            thread,
+            onBlocked: () {
+              if (mounted) setState(() {});
+            },
+          );
         }
+        return;
       case 'delete':
-        ChatBook.instance.remove(thread);
-        if (context.mounted) {
-          Navigator.of(context).pop();
-        }
+        _confirmDeleteChat();
         return;
     }
     ChatBook.instance.ping();
+  }
+
+  Future<void> _confirmDeleteChat() async {
+    final s = S.of(context);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppColors.card,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text(s.deleteChat, style: TextStyle(color: AppColors.ink, fontWeight: FontWeight.w700)),
+        content: Text(s.deleteAsk, style: TextStyle(color: AppColors.inkSoft)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(s.cancel, style: TextStyle(color: AppColors.faint)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(s.yes, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await ChatBook.instance.deleteChat(widget.thread);
+    if (mounted) {
+      _toast('Chat deleted');
+      Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _startCallFromChat(bool isVideo) async {
+    final thread = widget.thread;
+    final s = S.of(context);
+
+    if (thread.blocked) {
+      final unblock = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: AppColors.card,
+          title: Text('Unblock ${thread.name}?', style: TextStyle(color: AppColors.ink)),
+          content: Text(
+            'Unblock ${thread.name} to place a ${isVideo ? "video" : "voice"} call.',
+            style: TextStyle(color: AppColors.inkSoft),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(s.cancel)),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Unblock', style: TextStyle(color: AppColors.accent, fontWeight: FontWeight.bold)),
+            ),
+          ],
+        ),
+      );
+      if (unblock != true || !mounted) return;
+      await ChatBook.instance.toggleBlock(thread);
+      if (!mounted) return;
+    }
+
+    if (thread.blockedByPeer) {
+      _toast('You cannot call this contact.');
+      return;
+    }
+
+    if (thread.isGroup || (thread.phone.trim().isEmpty && thread.peerId == null)) {
+      if (thread.chatId == null) {
+        _toast('Group details not ready yet');
+        return;
+      }
+      final details = await GroupViewModel.instance.getGroupDetails(thread.chatId!);
+      final members = (details?['members'] as List? ?? []);
+      final myId = TokenStorage.instance.userId;
+      final recipientIds = members
+          .map((m) => (m['userId'] ?? m['id'])?.toString() ?? '')
+          .where((id) => id.isNotEmpty && id != myId)
+          .toList();
+      if (recipientIds.isEmpty) {
+        _toast('No other group members to call');
+        return;
+      }
+      String roomId = 'group_${DateTime.now().millisecondsSinceEpoch}';
+      String? callId;
+      String? token;
+      try {
+        final res = await CallViewModel.instance.initiateGroupCall(
+          recipientIds: recipientIds,
+          chatId: thread.chatId,
+          callType: isVideo ? 'video' : 'voice',
+          groupName: thread.header,
+        );
+        if (res != null) {
+          callId = (res['callId'] ?? res['call_id'] ?? res['id'])?.toString();
+          roomId = (res['roomId'] ??
+                  res['room_id'] ??
+                  res['channelName'] ??
+                  callId)
+              ?.toString() ??
+              roomId;
+          token = res['token']?.toString();
+        } else {
+          ChatSocketService.instance.initiateAgoraCall(
+            channelName: roomId,
+            callType: isVideo ? 'video' : 'voice',
+            isGroup: true,
+            recipientIds: recipientIds,
+            callId: roomId,
+          );
+        }
+      } catch (_) {
+        ChatSocketService.instance.initiateAgoraCall(
+          channelName: roomId,
+          callType: isVideo ? 'video' : 'voice',
+          isGroup: true,
+          recipientIds: recipientIds,
+          callId: roomId,
+        );
+      }
+      if (!mounted) return;
+      Navigator.of(context).push(
+        qRoute(
+          GroupCallScreen(
+            groupName: thread.header,
+            roomId: roomId,
+            callId: callId,
+            chatId: thread.chatId,
+            token: token,
+            participantIds: recipientIds,
+            isVideo: isVideo,
+          ),
+        ),
+      );
+      return;
+    }
+
+    Navigator.of(context).push(
+      qRoute(
+        isVideo
+            ? VideoCallScreen(
+                name: thread.header,
+                colorIndex: thread.colorIndex,
+                photo: thread.photo,
+                status: s.callStatus(thread.header),
+                recipientId: thread.peerId,
+                chatId: thread.chatId,
+              )
+            : VoiceCallScreen(
+                name: thread.header,
+                colorIndex: thread.colorIndex,
+                photo: thread.photo,
+                status: s.callStatus(thread.header),
+                recipientId: thread.peerId,
+                chatId: thread.chatId,
+              ),
+      ),
+    );
   }
 
   Future<void> _showEditContactDialog() async {
@@ -1138,7 +1293,23 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
           }
         });
 
-        // Persist alias in SharedPreferences
+        for (final t in ChatBook.instance.threads) {
+          final samePeer = thread.peerId != null &&
+              thread.peerId!.isNotEmpty &&
+              t.peerId == thread.peerId;
+          final sameChat = thread.chatId != null &&
+              thread.chatId!.isNotEmpty &&
+              t.chatId == thread.chatId;
+          if (samePeer || sameChat) {
+            t.header = newName;
+            t.name = newName;
+            if (newPhone.isNotEmpty) {
+              t.phone = newPhone;
+            }
+          }
+        }
+
+        // Persist alias locally for instant offline UI AND permanently in PostgreSQL
         try {
           final prefs = await SharedPreferences.getInstance();
           final idKey = thread.chatId ?? thread.peerId ?? thread.phone;
@@ -1163,9 +1334,23 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
         } catch (_) {}
 
         ChatBook.instance.ping();
-        _toast('Contact updated successfully');
+
+        final savedRemote = await ChatViewModel.instance.saveContactAlias(
+          peerId: thread.peerId,
+          chatId: thread.chatId,
+          customName: newName,
+          customPhone: newPhone.isNotEmpty ? newPhone : null,
+        );
+        if (savedRemote) {
+          unawaited(ChatBook.instance.loadLiveChats());
+          if (mounted) _toast('Contact saved permanently');
+        } else {
+          if (mounted) _toast('Saved locally (sync pending)');
+        }
       }
     }
+    nameCtrl.dispose();
+    phoneCtrl.dispose();
   }
 
   Future<void> _confirmClearChat() async {
@@ -1205,36 +1390,45 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
 
     if (confirm != true || !mounted) return;
 
-    final chatId = widget.thread.chatId;
-    if (chatId != null && chatId.isNotEmpty) {
-      await ChatViewModel.instance.clearChat(chatId);
+    await ChatBook.instance.clearChat(widget.thread);
+    if (mounted) {
+      setState(() {
+        widget.thread.messages.clear();
+      });
+      _toast('Chat history cleared');
     }
-    setState(() {
-      widget.thread.messages.clear();
-      widget.thread.preview = '';
-      widget.thread.unread = 0;
-    });
-    ChatBook.instance.ping();
-    _toast('Chat history cleared');
   }
 
   Future<void> _exportChat() async {
     final s = S.of(context);
-    final buffer = StringBuffer();
-    buffer.writeln('Qapp Chat Export: ${widget.thread.name}');
-    buffer.writeln(
-      'Date: ${DateTime.now().toLocal().toString().split('.')[0]}',
-    );
-    buffer.writeln('----------------------------------------');
-    for (final message in widget.thread.messages) {
-      final who = message.mine ? s.you : widget.thread.name;
-      final timeStr = message.time ?? '';
-      buffer.writeln('[$timeStr] $who: ${message.text}');
+    String text = '';
+    final chatId = widget.thread.chatId;
+    if (chatId != null && chatId.isNotEmpty) {
+      try {
+        final exported = await ChatViewModel.instance.exportChat(chatId);
+        if (exported != null && exported['text'] != null) {
+          text = exported['text'].toString();
+        }
+      } catch (_) {}
     }
-    buffer.writeln('----------------------------------------');
-    buffer.writeln('Total messages: ${widget.thread.messages.length}');
 
-    final text = buffer.toString();
+    if (text.isEmpty) {
+      final buffer = StringBuffer();
+      buffer.writeln('Qapp Chat Export: ${widget.thread.name}');
+      buffer.writeln(
+        'Date: ${DateTime.now().toLocal().toString().split('.')[0]}',
+      );
+      buffer.writeln('----------------------------------------');
+      for (final message in widget.thread.messages) {
+        final who = message.mine ? s.you : widget.thread.name;
+        final timeStr = message.time ?? '';
+        buffer.writeln('[$timeStr] $who: ${message.text}');
+      }
+      buffer.writeln('----------------------------------------');
+      buffer.writeln('Total messages: ${widget.thread.messages.length}');
+      text = buffer.toString();
+    }
+
     await Clipboard.setData(ClipboardData(text: text));
 
     try {
@@ -1310,7 +1504,8 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                           thread.wallpaperPath = file.path;
                           thread.wallpaperColor = null;
                         });
-                        _toast('Uploading wallpaper...');
+                        ChatBook.instance.ping();
+                        _toast('Updating wallpaper...');
                         String effectivePath = file.path!;
                         try {
                           final bytes = await File(file.path!).readAsBytes();
@@ -1319,24 +1514,21 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                             fileName:
                                 'wp_${DateTime.now().millisecondsSinceEpoch}.jpg',
                             type: 'image',
-                            chatId: thread.chatId,
                           );
-                          if (uploaded != null && uploaded['url'] != null) {
-                            effectivePath = uploaded['url'].toString();
-                            if (mounted) {
-                              setState(() {
-                                thread.wallpaperPath = effectivePath;
-                              });
-                            }
+                          final uploadedUrl = uploaded?['file']?['url']?.toString() ??
+                              uploaded?['url']?.toString();
+                          if (uploadedUrl != null && uploadedUrl.isNotEmpty) {
+                            effectivePath = uploadedUrl;
                           }
                         } catch (_) {}
-                        await _saveWallpaperPrefs(
-                          effectivePath,
-                          null,
-                          thread.themeIndex,
+                        await ChatBook.instance.updateWallpaper(
+                          thread,
+                          wallpaperPath: effectivePath,
+                          wallpaperColor: null,
+                          themeIndex: thread.themeIndex,
                         );
-                        ChatBook.instance.ping();
-                        _toast('Wallpaper updated for both users!');
+                        if (mounted) setState(() {});
+                        _toast('Wallpaper updated!');
                       }
                     },
                     child: Padding(
@@ -1421,9 +1613,13 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                             thread.wallpaperColor = chosenColor;
                             thread.themeIndex = i;
                           });
-                          ChatBook.instance.ping();
+                          ChatBook.instance.updateWallpaper(
+                            thread,
+                            wallpaperPath: null,
+                            wallpaperColor: chosenColor,
+                            themeIndex: i,
+                          );
                           _toast('Wallpaper color applied');
-                          _saveWallpaperPrefs(null, chosenColor, i);
                         },
                         child: Container(
                           width: 48,
@@ -1481,9 +1677,13 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                           thread.wallpaperColor = null;
                           thread.themeIndex = 0;
                         });
-                        ChatBook.instance.ping();
+                        ChatBook.instance.updateWallpaper(
+                          thread,
+                          wallpaperPath: null,
+                          wallpaperColor: null,
+                          themeIndex: 0,
+                        );
                         _toast('Wallpaper reset to default');
-                        _saveWallpaperPrefs(null, null, 0);
                       },
                     ),
                   ),
@@ -1491,49 +1691,6 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
             ),
           ),
         );
-      },
-    );
-  }
-
-  Future<void> _saveWallpaperPrefs(
-    String? path,
-    int? color,
-    int themeIdx,
-  ) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final idKey =
-          widget.thread.chatId ?? widget.thread.peerId ?? widget.thread.phone;
-      if (idKey.isNotEmpty) {
-        if (path != null) {
-          await prefs.setString('qapp_wallpaper_path_$idKey', path);
-        } else {
-          await prefs.remove('qapp_wallpaper_path_$idKey');
-        }
-        if (color != null) {
-          await prefs.setInt('qapp_wallpaper_color_$idKey', color);
-        } else {
-          await prefs.remove('qapp_wallpaper_color_$idKey');
-        }
-        await prefs.setInt('qapp_theme_idx_$idKey', themeIdx);
-      }
-      final cId = widget.thread.chatId;
-      if (cId != null && cId.isNotEmpty) {
-        ChatViewModel.instance.updateWallpaper(
-          cId,
-          wallpaperUrl: path,
-          wallpaperColor: color,
-        );
-      }
-    } catch (_) {}
-  }
-
-  void _showBlockReportDialog(ChatThread thread) {
-    showBlockReportDialog(
-      context,
-      thread,
-      onBlocked: () {
-        if (mounted) setState(() => thread.blocked = true);
       },
     );
   }
@@ -1573,6 +1730,48 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
       }
       await prefs.setStringList('qapp_starred_messages', starredKeys);
     } catch (_) {}
+  }
+
+  Future<void> _showEditMessageDialog(ChatMessage message) async {
+    final controller = TextEditingController(text: message.text);
+    final updated = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppColors.card,
+        title: Text('Edit Message', style: TextStyle(color: AppColors.ink)),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLines: 4,
+          minLines: 1,
+          style: TextStyle(color: AppColors.ink),
+          decoration: const InputDecoration(hintText: 'Update your message...'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (updated == null || updated.isEmpty || updated == message.text || message.id == null) {
+      return;
+    }
+    final res = await ChatViewModel.instance.editMessage(message.id!, updated);
+    if (res != null && mounted) {
+      setState(() {
+        message.originalBody ??= message.text;
+        message.text = res['body']?.toString() ?? updated;
+        message.isEdited = true;
+        message.editCount = (res['edit_count'] as num?)?.toInt() ?? (message.editCount + 1);
+        message.editedAt = DateTime.now();
+      });
+    }
   }
 
   void _messageMenu(ChatMessage message) {
@@ -1629,6 +1828,46 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                         ),
                     ],
                   ),
+                ),
+              if (message.mine &&
+                  !message.deleted &&
+                  message.kind == ChatKind.text &&
+                  message.id != null)
+                ListTile(
+                  leading: Icon(Icons.edit_rounded, color: AppColors.ink),
+                  title: Text(
+                    'Edit message',
+                    style: TextStyle(
+                      color: AppColors.ink,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  onTap: () {
+                    Navigator.pop(sheet);
+                    _showEditMessageDialog(message);
+                  },
+                ),
+              if (message.isEdited && message.id != null)
+                ListTile(
+                  leading: Icon(Icons.history_rounded, color: AppColors.accent),
+                  title: Text(
+                    'Edit History (${message.editCount > 0 ? message.editCount : 1})',
+                    style: TextStyle(
+                      color: AppColors.ink,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  onTap: () {
+                    Navigator.pop(sheet);
+                    MessageEditHistorySheet.show(
+                      context,
+                      messageId: message.id!,
+                      currentText: message.text,
+                      isMine: message.mine,
+                      initialOriginalBody: message.originalBody,
+                      initialEditCount: message.editCount,
+                    );
+                  },
                 ),
               ListTile(
                 leading: Icon(Icons.star_rounded, color: AppColors.ink),
@@ -3115,14 +3354,33 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
   Widget build(BuildContext context) {
     final thread = widget.thread;
     final s = S.of(context);
-    final query = _find.text.trim().toLowerCase();
-    final shown = query.isEmpty
-        ? _messages
-        : _messages
-              .where((message) => message.text.toLowerCase().contains(query))
-              .toList();
+    return ListenableBuilder(
+      listenable: ChatBook.instance,
+      builder: (context, _) {
+        // Sync live wallpaper/theme from ChatBook in case socket or another screen updated it
+        for (final t in ChatBook.instance.threads) {
+          final sameChat = (thread.chatId != null &&
+                  thread.chatId!.isNotEmpty &&
+                  t.chatId == thread.chatId) ||
+              (!thread.isGroup &&
+                  thread.peerId != null &&
+                  thread.peerId!.isNotEmpty &&
+                  t.peerId == thread.peerId);
+          if (sameChat && !identical(t, thread)) {
+            thread.wallpaperPath = t.wallpaperPath;
+            thread.wallpaperColor = t.wallpaperColor;
+            thread.themeIndex = t.themeIndex;
+            break;
+          }
+        }
+        final query = _find.text.trim().toLowerCase();
+        final shown = query.isEmpty
+            ? _messages
+            : _messages
+                  .where((message) => message.text.toLowerCase().contains(query))
+                  .toList();
 
-    return Scaffold(
+        return Scaffold(
       backgroundColor: AppColors.background,
       resizeToAvoidBottomInset: true,
       body: Stack(
@@ -3175,9 +3433,9 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                                     name: thread.name,
                                     size: 40,
                                     colorIndex: thread.colorIndex,
-                                    photo: thread.photo,
-                                    bytes: thread.photoBytes,
-                                    online: thread.online,
+                                    photo: thread.blockedByPeer ? null : thread.photo,
+                                    bytes: thread.blockedByPeer ? null : thread.photoBytes,
+                                    online: (!thread.blocked && !thread.blockedByPeer) && thread.online,
                                   ),
                                   const SizedBox(width: 10),
                                   Expanded(
@@ -3195,56 +3453,57 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                                             fontWeight: FontWeight.w800,
                                           ),
                                         ),
-                                        _peerTyping
-                                            ? Text(
-                                                (thread.isGroup &&
-                                                        _peerTypingName !=
-                                                            null &&
-                                                        _peerTypingName!
-                                                            .isNotEmpty)
-                                                    ? '$_peerTypingName is typing...'
-                                                    : 'typing...',
-                                                style: const TextStyle(
-                                                  color: AppColors.accent,
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.w700,
-                                                  fontStyle: FontStyle.italic,
-                                                ),
-                                              )
-                                            : thread.online
-                                            ? Row(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  const PulsingOnlineDot(
-                                                    size: 7,
-                                                    showRing: true,
+                                        if (!thread.blocked && !thread.blockedByPeer)
+                                          _peerTyping
+                                              ? Text(
+                                                  (thread.isGroup &&
+                                                          _peerTypingName !=
+                                                              null &&
+                                                          _peerTypingName!
+                                                              .isNotEmpty)
+                                                      ? '$_peerTypingName is typing...'
+                                                      : 'typing...',
+                                                  style: const TextStyle(
+                                                    color: AppColors.accent,
+                                                    fontSize: 12,
+                                                    fontWeight: FontWeight.w700,
+                                                    fontStyle: FontStyle.italic,
                                                   ),
-                                                  const SizedBox(width: 5),
-                                                  Text(
-                                                    s.online,
-                                                    style: TextStyle(
-                                                      color: AppColors.accent,
-                                                      fontSize: 12,
-                                                      fontWeight:
-                                                          FontWeight.w700,
+                                                )
+                                              : thread.online
+                                              ? Row(
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    const PulsingOnlineDot(
+                                                      size: 7,
+                                                      showRing: true,
                                                     ),
+                                                    const SizedBox(width: 5),
+                                                    Text(
+                                                      s.online,
+                                                      style: TextStyle(
+                                                        color: AppColors.accent,
+                                                        fontSize: 12,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                )
+                                              : Text(
+                                                  thread.lastSeen != null
+                                                      ? 'Last seen ${formatLastSeen(thread.lastSeen)}'
+                                                      : (thread.time.isNotEmpty
+                                                            ? thread.time
+                                                            : ''),
+                                                  softWrap: true,
+                                                  style: TextStyle(
+                                                    color: Colors.white
+                                                        .withValues(alpha: 0.7),
+                                                    fontSize: 12,
+                                                    fontWeight: FontWeight.w600,
                                                   ),
-                                                ],
-                                              )
-                                            : Text(
-                                                thread.lastSeen != null
-                                                    ? 'Last seen ${formatLastSeen(thread.lastSeen)}'
-                                                    : (thread.time.isNotEmpty
-                                                          ? thread.time
-                                                          : ''),
-                                                softWrap: true,
-                                                style: TextStyle(
-                                                  color: Colors.white
-                                                      .withValues(alpha: 0.7),
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.w600,
                                                 ),
-                                              ),
                                       ],
                                     ),
                                   ),
@@ -3253,20 +3512,7 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                             ),
                           ),
                           IconButton(
-                            onPressed: () {
-                              Navigator.of(context).push(
-                                qRoute(
-                                  VoiceCallScreen(
-                                    name: thread.header,
-                                    colorIndex: thread.colorIndex,
-                                    photo: thread.photo,
-                                    status: s.callStatus(thread.header),
-                                    recipientId: thread.peerId,
-                                    chatId: thread.chatId,
-                                  ),
-                                ),
-                              );
-                            },
+                            onPressed: () => _startCallFromChat(false),
                             icon: const Icon(Icons.call_rounded),
                           ),
                           PopupMenuButton<String>(
@@ -3274,6 +3520,20 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                             icon: const Icon(Icons.more_vert_rounded),
                             onSelected: (value) => _headerAction(value),
                             itemBuilder: (context) => [
+                              if (thread.isGroup)
+                                PopupMenuItem(
+                                  value: 'group_qr',
+                                  child: Row(
+                                    children: [
+                                      Icon(Icons.qr_code_rounded, size: 18, color: AppColors.ink),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        'Group QR Code',
+                                        style: TextStyle(color: AppColors.ink),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               if (!thread.isGroup)
                                 PopupMenuItem(
                                   value: 'edit_contact',
@@ -3340,20 +3600,7 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                             ],
                           ),
                           IconButton(
-                            onPressed: () {
-                              Navigator.of(context).push(
-                                qRoute(
-                                  VideoCallScreen(
-                                    name: thread.header,
-                                    colorIndex: thread.colorIndex,
-                                    photo: thread.photo,
-                                    status: s.callStatus(thread.header),
-                                    recipientId: thread.peerId,
-                                    chatId: thread.chatId,
-                                  ),
-                                ),
-                              );
-                            },
+                            onPressed: () => _startCallFromChat(true),
                             icon: const Icon(Icons.videocam_rounded),
                           ),
                         ],
@@ -3367,35 +3614,40 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
                     fit: StackFit.expand,
                     children: [
                       if (thread.wallpaperPath != null &&
-                          thread.wallpaperPath!.isNotEmpty) ...[
-                        Builder(
-                          builder: (ctx) {
-                            final wp = thread.wallpaperPath!.trim();
-                            final isLocal =
-                                !wp.startsWith('http') &&
-                                !wp.startsWith('/') &&
-                                !wp.startsWith('uploads/') &&
-                                File(wp).existsSync();
-                            if (isLocal) {
-                              return Positioned.fill(
-                                child: Image.file(File(wp), fit: BoxFit.cover),
-                              );
-                            }
-                            final resolvedUrl = resolveMediaUrl(wp);
-                            if (resolvedUrl.isNotEmpty) {
-                              return Positioned.fill(
-                                child: Image.network(
+                          thread.wallpaperPath!.isNotEmpty)
+                        Positioned.fill(
+                          child: Builder(
+                            builder: (ctx) {
+                              final wp = thread.wallpaperPath!.trim();
+                              final isRemotePath =
+                                  wp.startsWith('http://') ||
+                                  wp.startsWith('https://') ||
+                                  wp.startsWith('/uploads/') ||
+                                  wp.startsWith('uploads/');
+                              final isLocal =
+                                  !isRemotePath && File(wp).existsSync();
+                              if (isLocal) {
+                                return Image.file(
+                                  File(wp),
+                                  key: ValueKey(wp),
+                                  fit: BoxFit.cover,
+                                );
+                              }
+                              final resolvedUrl = resolveMediaUrl(wp);
+                              if (resolvedUrl.isNotEmpty) {
+                                return Image.network(
                                   resolvedUrl,
+                                  key: ValueKey(resolvedUrl),
                                   fit: BoxFit.cover,
                                   errorBuilder: (c, err, stack) =>
-                                      const SizedBox(),
-                                ),
-                              );
-                            }
-                            return const SizedBox.shrink();
-                          },
-                        ),
-                      ] else if (thread.wallpaperColor != null)
+                                      const SizedBox.shrink(),
+                                );
+                              }
+                              return const SizedBox.shrink();
+                            },
+                          ),
+                        )
+                      else if (thread.wallpaperColor != null)
                         Positioned.fill(
                           child: Container(
                             color: Color(thread.wallpaperColor!),
@@ -4040,6 +4292,8 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
         ],
       ),
     );
+      },
+    );
   }
 
   Widget _dateBadge(String text) {
@@ -4071,6 +4325,207 @@ class _ChatOpenScreenState extends State<ChatOpenScreen>
       ),
     );
   }
+}
+
+Future<void> showWhatsAppBlockDialog(
+  BuildContext context,
+  ChatThread thread, {
+  VoidCallback? onBlocked,
+}) async {
+  bool reportContact = false;
+  bool submitting = false;
+  String selectedReason = 'Unwanted messages';
+  final descCtrl = TextEditingController();
+  const reportReasons = [
+    'Unwanted messages',
+    'Fake account',
+    'Fraud / Scam',
+    'Promotional spam',
+    'Harassment / Abuse',
+    'Suspicious links',
+  ];
+
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) {
+      return StatefulBuilder(
+        builder: (dialogCtx, setDialogState) {
+          return AlertDialog(
+            backgroundColor: AppColors.card,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+            ),
+            title: Text(
+              'Block ${thread.name}?',
+              style: TextStyle(
+                color: AppColors.ink,
+                fontWeight: FontWeight.w800,
+                fontSize: 18,
+              ),
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Blocked contacts will no longer be able to call you or send you messages. They will not be notified.',
+                    style: TextStyle(
+                      color: AppColors.inkSoft,
+                      fontSize: 13.5,
+                      height: 1.4,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: submitting
+                        ? null
+                        : () => setDialogState(
+                              () => reportContact = !reportContact,
+                            ),
+                    child: Row(
+                      children: [
+                        Checkbox(
+                          value: reportContact,
+                          activeColor: AppColors.accent,
+                          onChanged: submitting
+                              ? null
+                              : (v) => setDialogState(
+                                    () => reportContact = v ?? false,
+                                  ),
+                        ),
+                        Expanded(
+                          child: Text(
+                            'Report spam / abuse',
+                            style: TextStyle(
+                              color: AppColors.ink,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (reportContact) ...[
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: reportReasons.map((r) {
+                        final active = selectedReason == r;
+                        return ChoiceChip(
+                          label: Text(
+                            r,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: active ? Colors.white : AppColors.inkSoft,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          selected: active,
+                          selectedColor: const Color(0xFFFF6B6B),
+                          backgroundColor: AppColors.surface,
+                          onSelected: submitting
+                              ? null
+                              : (_) => setDialogState(() => selectedReason = r),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: descCtrl,
+                      maxLines: 2,
+                      style: TextStyle(color: AppColors.ink, fontSize: 13),
+                      decoration: InputDecoration(
+                        hintText: 'Optional details for Admin review...',
+                        hintStyle: TextStyle(color: AppColors.faint, fontSize: 12.5),
+                        filled: true,
+                        fillColor: AppColors.surface,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide.none,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting ? null : () => Navigator.pop(dialogCtx),
+                child: Text(
+                  'Cancel',
+                  style: TextStyle(
+                    color: AppColors.inkSoft,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        setDialogState(() => submitting = true);
+                        try {
+                          if (reportContact &&
+                              thread.peerId != null &&
+                              thread.peerId!.isNotEmpty) {
+                            await ChatViewModel.instance.reportAndBlockUser(
+                              targetUserId: thread.peerId!,
+                              category: selectedReason.toLowerCase().contains('harassment')
+                                  ? 'harassment'
+                                  : 'spam',
+                              reason: selectedReason,
+                              description: descCtrl.text.trim().isEmpty
+                                  ? null
+                                  : descCtrl.text.trim(),
+                              block: true,
+                            );
+                            thread.blocked = true;
+                            thread.online = false;
+                            ChatBook.instance.ping();
+                          } else if (!thread.blocked) {
+                            await ChatBook.instance.toggleBlock(thread);
+                          }
+                          if (dialogCtx.mounted) {
+                            Navigator.pop(dialogCtx);
+                          }
+                          onBlocked?.call();
+                        } catch (e) {
+                          if (dialogCtx.mounted) {
+                            setDialogState(() => submitting = false);
+                            ScaffoldMessenger.of(dialogCtx).showSnackBar(
+                              SnackBar(
+                                content: Text('Failed to block: $e'),
+                              ),
+                            );
+                          }
+                        }
+                      },
+                child: submitting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : Text(
+                        reportContact ? 'Report & Block' : 'Block',
+                        style: const TextStyle(
+                          color: Color(0xFFFF6B6B),
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+              ),
+            ],
+          );
+        },
+      );
+    },
+  );
+  descCtrl.dispose();
 }
 
 void showBlockReportDialog(
@@ -4417,6 +4872,33 @@ class _Bubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final mine = message.mine;
+    if (message.kind == ChatKind.system) {
+      return Center(
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 6, horizontal: 20),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          decoration: BoxDecoration(
+            color: AppColors.card.withValues(alpha: 0.90),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: AppColors.ink.withValues(alpha: 0.08)),
+          ),
+          child: Text(
+            message.text,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: AppColors.inkSoft,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (message.kind == ChatKind.call) {
+      return _buildCallEventCard(context, mine);
+    }
+
     final bubbleWidget = Padding(
       padding: const EdgeInsets.symmetric(vertical: 5),
       child: Align(
@@ -4604,6 +5086,31 @@ class _Bubble extends StatelessWidget {
                                   color: Color(0xFFE7C56A),
                                 ),
                               ),
+                            if (message.isEdited && message.id != null)
+                              GestureDetector(
+                                onTap: () {
+                                  MessageEditHistorySheet.show(
+                                    context,
+                                    messageId: message.id!,
+                                    currentText: message.text,
+                                    isMine: message.mine,
+                                    initialOriginalBody: message.originalBody,
+                                    initialEditCount: message.editCount,
+                                  );
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.only(right: 5),
+                                  child: Text(
+                                    'Edited',
+                                    style: TextStyle(
+                                      color: AppColors.accent,
+                                      fontSize: 10.5,
+                                      fontStyle: FontStyle.italic,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              ),
                             if (message.time != null &&
                                 message.time!.isNotEmpty)
                               Text(
@@ -4677,6 +5184,163 @@ class _Bubble extends StatelessWidget {
         ),
       ),
       child: bubbleWidget,
+    );
+  }
+
+  Widget _buildCallEventCard(BuildContext context, bool mine) {
+    Map<String, dynamic> info = {};
+    try {
+      final decoded = jsonDecode(message.text);
+      if (decoded is Map) info = Map<String, dynamic>.from(decoded);
+    } catch (_) {}
+
+    final isVideo = info['callType'] == 'video' ||
+        message.text.toLowerCase().contains('video');
+    final status = info['status']?.toString() ?? 'ended';
+    final durSec = (info['durationSec'] is num)
+        ? (info['durationSec'] as num).toInt()
+        : (int.tryParse(info['durationSec']?.toString() ?? '') ?? 0);
+    final isMissed = status == 'missed' || status == 'no_answer';
+    final isRejected = status == 'rejected';
+    final isRed = isMissed || isRejected;
+
+    final startDt = DateTime.tryParse(info['startedAt']?.toString() ?? '')?.toLocal() ??
+        message.createdAt?.toLocal();
+    final endDt = DateTime.tryParse(info['endedAt']?.toString() ?? '')?.toLocal();
+
+    final startStr = startDt != null ? formatMessageTime(startDt) : (message.time ?? '');
+    final endStr = endDt != null ? formatMessageTime(endDt) : '';
+
+    String title;
+    if (isMissed) {
+      title = mine
+          ? (isVideo ? 'Outgoing video call' : 'Outgoing voice call')
+          : (isVideo ? 'Missed video call' : 'Missed voice call');
+    } else if (isRejected) {
+      title = isVideo ? 'Video call declined' : 'Voice call declined';
+    } else {
+      title = mine
+          ? (isVideo ? 'Outgoing video call' : 'Outgoing voice call')
+          : (isVideo ? 'Incoming video call' : 'Incoming voice call');
+    }
+
+    String durLabel = '';
+    if (durSec > 0) {
+      final mins = durSec ~/ 60;
+      final secs = durSec % 60;
+      durLabel = mins > 0 ? '${mins}m ${secs}s' : '${secs}s';
+    }
+
+    final timeDetail = StringBuffer();
+    if (startStr.isNotEmpty && endStr.isNotEmpty && startStr != endStr) {
+      timeDetail.write('$startStr → Cut $endStr');
+    } else if (endStr.isNotEmpty) {
+      timeDetail.write('Cut $endStr');
+    } else if (startStr.isNotEmpty) {
+      timeDetail.write(startStr);
+    }
+    if (durLabel.isNotEmpty) {
+      if (timeDetail.isNotEmpty) timeDetail.write(' • ');
+      timeDetail.write(durLabel);
+    } else if (isMissed) {
+      if (timeDetail.isNotEmpty) timeDetail.write(' • ');
+      timeDetail.write('No answer');
+    } else if (isRejected) {
+      if (timeDetail.isNotEmpty) timeDetail.write(' • ');
+      timeDetail.write('Declined');
+    }
+
+    final badgeColor = isRed ? const Color(0xFFEF4444) : const Color(0xFF25D366);
+    final IconData iconData = isRed
+        ? (isVideo ? Icons.missed_video_call_rounded : Icons.phone_missed_rounded)
+        : (isVideo
+              ? Icons.videocam_rounded
+              : (mine ? Icons.call_made_rounded : Icons.call_received_rounded));
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Align(
+        alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+        child: GestureDetector(
+          onTap: () {
+            if (thread == null || thread!.isGroup) return;
+            Navigator.of(context).push(
+              qRoute(
+                isVideo
+                    ? VideoCallScreen(
+                        name: thread!.header,
+                        recipientId: thread!.peerId,
+                        photo: thread!.photo,
+                        chatId: thread!.chatId,
+                      )
+                    : VoiceCallScreen(
+                        name: thread!.header,
+                        recipientId: thread!.peerId,
+                        photo: thread!.photo,
+                        chatId: thread!.chatId,
+                      ),
+              ),
+            );
+          },
+          child: Container(
+            constraints: BoxConstraints(
+              maxWidth: MediaQuery.sizeOf(context).width * 0.76,
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: mine ? AppColors.bubbleMine(color) : AppColors.bubbleIn,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: isRed
+                    ? badgeColor.withValues(alpha: 0.45)
+                    : AppColors.ink.withValues(alpha: 0.08),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: badgeColor.withValues(alpha: 0.16),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(iconData, color: badgeColor, size: 20),
+                ),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        title,
+                        style: TextStyle(
+                          color: isRed && !mine
+                              ? const Color(0xFFFF6B6B)
+                              : AppColors.ink,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        timeDetail.toString(),
+                        style: TextStyle(
+                          color: AppColors.inkSoft,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
